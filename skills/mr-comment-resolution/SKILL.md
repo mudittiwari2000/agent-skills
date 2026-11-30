@@ -172,7 +172,11 @@ commands, from where the repo runs them:
   rules someone named. A type-aware rule the reviewer didn't mention
   (`reduce-initial-value`, `different-types-comparison`) can fail the next gate
   run after you fixed the named ones. Compare base against head, so only the
-  issues the MR introduces count. "Old head
+  issues the MR introduces count. The plugin's recommended set is not the
+  server's default profile either: some default-profile rules are off in it.
+  `no-duplicate-string` (S1192) is one, so force it on. It also fires on a
+  pre-existing literal in any file the MR touches, because the server counts
+  the whole changed file. "Old head
   reports exactly the reviewer's N, new head reports 0" is strong evidence. It is
   still not the gate, though: the ESLint plugin is a subset of the server's rules
   (its README says so). The server also runs rules it adopts from other plugins,
@@ -329,6 +333,10 @@ A review round changes facts other people read. After the push:
 
 ## Revision notes
 
+- **30 November 2026** — a gate failed on S1192 after a clean local run: the
+  plugin's recommended set leaves `no-duplicate-string` off, and the literal
+  predated the MR in a file it touched. Added: force the default-profile rules
+  the recommended set omits.
 - **27 November 2026 (evening)** — the plugin's full set came back clean but the
   gate still failed: the issue came from a typescript-eslint rule Sonar adopts
   (S6606), introduced by the previous round's own fix. Added the adopted-plugin
