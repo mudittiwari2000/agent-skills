@@ -1,6 +1,6 @@
 ---
 name: mr-review
-description: Ground and review a GitLab merge request across the whole codebase, not just the diff. Use when the user shares a gitlab.com merge-request URL or IID (e.g. "review this MR", "review !123", pastes a /-/merge_requests/ link), shares a Slack (or other chat) message link whose message asks for an MR review, names a branch to review, or asks to review the current working-tree changes, for any repo under ~/dev/repos, including agent tooling repositories (skills, scripts, MCP servers, and plugins). Fetches the MR into an isolated worktree, traces every changed symbol through its real callers/tests/config, checks correctness, regressions, security, error handling, tests, and repo conventions, verifies claims by running the repo's own checks when feasible, and emits a severity-ranked report. Local report by default; optionally posts it to GitLab or to the JIRA ticket identified from the source branch or MR title, but only when explicitly asked and only after verifying that the reviewed commit is still current. Given a chat message link, it reads the message and thread to find the MR, then (after the user's yes or a standing preference) posts the review on the MR and leaves a short pointer reply in that thread as an unsent draft for the user to send. When the user wants to review the MR themselves and asks where to look, use guided-mr-review instead.
+description: Ground and review a GitLab merge request across the whole codebase, not just the diff. Use when the user shares a gitlab.com merge-request URL or IID (e.g. "review this MR", "review !123", pastes a /-/merge_requests/ link), shares a Slack (or other chat) message link whose message asks for an MR review, names a branch to review, or asks to review the current working-tree changes, for any repo under ~/dev/repos, including agent tooling repositories (skills, scripts, MCP servers, and plugins). Fetches the MR into an isolated worktree, traces every changed symbol through its real callers/tests/config, checks correctness, regressions, security, error handling, tests, and repo conventions, verifies claims by running the repo's own checks when feasible, and emits a severity-ranked report. Local report by default; optionally posts it to GitLab or to the JIRA ticket identified from the source branch or MR title, but only when explicitly asked and only after verifying that the reviewed commit is still current. Given a chat message link, it reads the message and thread to find the MR, then (after the user's yes or a standing preference) posts the review on the MR and leaves a short pointer reply in that thread: an unsent draft for the user to send by default, or sent directly when the user or the overlay records a standing preference for that. When the user wants to review the MR themselves and asks where to look, use guided-mr-review instead.
 ---
 
 # MR Review (grounded, whole-codebase)
@@ -393,17 +393,23 @@ once the report is saved:
    and nits. Either way, leave out the Codex table and anything the report
    marks "not verified" as if it were a pass. No blockquotes, because the `>`
    column gets copied with the text.
-4. **Deliver it as a draft by default.** The reply tags another person, so
-   create it as an unsent **thread draft** (`thread_ts` = the parent `ts`; for
-   Slack, `slack_send_message_draft`). Follow the agent-alerts "Messages that
-   tag other people" rules for formatting and for an existing draft in the
-   channel. Send it directly only when the user explicitly says to send rather
-   than draft, **and** the organisation's send policy (overlay) allows that
-   channel. When a send guard denies the call, report the denial. Never edit
-   the guard or its allowlist to get past it.
+4. **Draft by default, send when the user prefers that.** The reply tags
+   another person, so by default create it as an unsent **thread draft**
+   (`thread_ts` = the parent `ts`; for Slack, `slack_send_message_draft`).
+   Follow the agent-alerts "Messages that tag other people" rules for
+   formatting and for an existing draft in the channel. Send it directly
+   (for Slack, `slack_send_message` with `thread_ts`) when the user says to,
+   for this reply or as a standing preference recorded in the overlay, **and**
+   the organisation's send policy allows that channel. Redo the freshness
+   check from point 1 right before sending, because a sent reply can't be
+   pulled back the way a draft can. When an earlier draft of this reply
+   exists, pass its id (`draft_id`) so the send replaces it instead of
+   leaving a stale draft in the user's composer. When a send guard denies the
+   call, report the denial and fall back to a draft. Never edit the guard or
+   its allowlist to get past it; only the user's own grant goes in.
 5. **Tell the user** the MR note link (when step 6 posted one), the channel
-   name, that the reply is a draft in that thread (or the sent message's
-   link), and the draft id when the tool returns one.
+   name, and either the sent message's link or that the reply is a draft in
+   that thread, with the draft id when the tool returns one.
 
 A thread reply does not imply posting to Jira. Posting to GitLab follows point
 2: the user's yes, or a standing preference in the overlay.
@@ -414,6 +420,10 @@ the questions too heavy for chat, and wanted the MR to carry the detail.
 Revision 6 Nov 2026: the pointer got a fixed layout (verdict line, bullets,
 labelled link). The one-line version with "0 Blocker/High/Medium/Low" and a
 bare note URL was hard to read.
+Revision 1 Dec 2026: the reply can be sent rather than drafted. A user
+found drafting a short pointer to the author an unneeded extra step and asked
+for review replies to go out directly; drafting stays the default for anyone
+who hasn't said so.
 
 ### 7. Post to JIRA — only when explicitly asked
 
