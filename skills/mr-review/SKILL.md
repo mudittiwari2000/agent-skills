@@ -290,7 +290,7 @@ python3 $SKILL_DIR/scripts/gitlab_review.py post \
 ```
 
 The helper passes the report over stdin without shell interpolation, verifies
-the live MR head first, and uses GitLab's duplicate protection. If it reports
+the live MR head first, and skips a note whose body is already on the MR. It posts through the notes API, so the summary is a plain note that can't be resolved and never holds the merge (`glab mr note create` would make it a resolvable thread). If it reports
 `STALE_REVIEW`, stop: fetch and review the new head before posting. Use
 `--allow-stale` only when the user explicitly asks to post the older review
 despite that warning; use `--repost` only when they explicitly request a

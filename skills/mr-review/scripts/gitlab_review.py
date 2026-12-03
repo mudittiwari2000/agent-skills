@@ -215,33 +215,32 @@ def post_note(args):
     project, iid, current = ensure_current_head(
         args.mr_url, args.head_sha, allow_stale=args.allow_stale
     )
-    command = ["glab", "mr", "note", "create", iid, "-R", project]
+    # Posted through the notes API, not `glab mr note create`: glab makes the
+    # note a resolvable discussion, and a resolvable summary holds the merge
+    # under a "resolve all threads" rule. A plain note cannot be resolved.
+    # Blocking findings get their own resolvable threads (`inline`).
+    api_root = f"projects/{quote(project, safe='')}/merge_requests/{iid}"
+    mr_web = args.mr_url.split("#")[0].rstrip("/")
+    body = report.strip()
     if not args.repost:
-        command.append("--unique")
+        for note in paged(f"{api_root}/notes"):
+            if note.get("body", "").strip() == body:
+                print(f"MR_IID={iid}")
+                print(f"CURRENT_MR_HEAD={current}")
+                print(f"SKIPPED_DUPLICATE note {note.get('id')}")
+                print(f"NOTE_URL={mr_web}#note_{note.get('id')}")
+                return
     try:
-        result = subprocess.run(
-            command, input=report, check=True, capture_output=True, text=True, timeout=30
-        )
-    except FileNotFoundError:
-        die("glab is not installed; cannot post the GitLab review")
-    except subprocess.TimeoutExpired:
-        die("timed out while posting the GitLab review")
-    except subprocess.CalledProcessError as error:
-        detail = (error.stderr or error.stdout or "unknown glab error").strip()[:1000]
-        die(f"glab could not post the review to MR !{iid} in {project}: {detail}")
+        result = glab_api([f"{api_root}/notes"], payload={"body": body})
+    except RuntimeError as error:
+        die(f"could not post the review to MR !{iid} in {project}: {str(error)[:1000]}")
 
     print(f"MR_IID={iid}")
     print(f"CURRENT_MR_HEAD={current}")
     print("POSTED_GITLAB_NOTE=true")
-    output = result.stdout.strip()
-    note_url = next(
-        (word for word in output.split() if word.startswith("http") and "#note_" in word),
-        "",
-    )
-    if note_url:
-        print(f"NOTE_URL={note_url}")
-    if output:
-        print(output)
+    note_id = (result or {}).get("id")
+    if note_id:
+        print(f"NOTE_URL={mr_web}#note_{note_id}")
 
 
 def main():
