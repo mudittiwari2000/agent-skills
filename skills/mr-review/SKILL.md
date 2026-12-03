@@ -307,12 +307,24 @@ the comments to a JSON list beside the report
 ```json
 [
   {"path": "src/a.ts", "line": 42, "body": "**Headline sentence.** Why, and the fix."},
+  {"path": "src/b.ts", "line": 7, "blocking": false, "body": "**Non-blocking:** ..."},
   {"body": "**The app version needs a bump.** ..."}
 ]
 ```
 
 `path` is the file at the MR head, `line` the line number in the new file.
-Leave both out for a finding with no line, such as a missing version bump. Each
+Leave both out for a finding with no line, such as a missing version bump.
+`blocking` (default `true`) decides what GitLab gets:
+
+- **Blocking** (a Required finding, or anything that must change before
+  merge): a resolvable discussion, on its line when the line is in the diff.
+  Under a "resolve all threads before merge" rule it holds the merge until
+  someone resolves it, which is the point.
+- **Non-blocking** (`"blocking": false`): a plain MR note, which GitLab cannot
+  resolve, so it never holds the merge. A note can't sit on a diff line, so
+  the helper starts it with a link to that line at the head commit.
+
+Each
 `body` stands alone, because it is read next to the code, not next to the
 report:
 
@@ -340,7 +352,7 @@ It anchors each comment with GitLab's diff position: an added line gets
 A line outside the diff, or one GitLab rejects, is posted as a general
 discussion that starts with a link to that line at the head commit. It
 prints one line per comment (`INLINE_POSTED`, `GENERAL_POSTED`,
-`INLINE_REJECTED`, `SKIPPED_DUPLICATE`) with the note URL. Add `--dry-run`
+`NOTE_POSTED`, `INLINE_REJECTED`, `SKIPPED_DUPLICATE`) with the note URL. Add `--dry-run`
 to see the anchors without posting. An identical comment already on the
 same line is skipped unless `--repost`.
 

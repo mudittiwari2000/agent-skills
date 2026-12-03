@@ -103,6 +103,8 @@ def load_comments(path):
             die(f"comment {index} needs a non-empty 'body'")
         if item.get("line") is not None and not item.get("path"):
             die(f"comment {index} has a 'line' but no 'path'")
+        if "blocking" in item and not isinstance(item["blocking"], bool):
+            die(f"comment {index} has a non-boolean 'blocking'")
     return comments
 
 
@@ -132,11 +134,16 @@ def post_inline(args):
     print(f"CURRENT_MR_HEAD={current}")
     for item in comments:
         path, line, body = item.get("path"), item.get("line"), item["body"].strip()
+        # Blocking findings are resolvable discussions (on their line when it
+        # is in the diff), so a "resolve all threads" rule holds the merge
+        # until they are dealt with. Non-blocking ones are plain MR notes:
+        # GitLab cannot resolve those, so they never hold the merge.
+        blocking = item.get("blocking", True)
         payload = {"body": body}
         where = f"{path}:{line}" if path else "general"
         diff = diffs.get(path) if path else None
         anchored = False
-        if diff and line is not None:
+        if blocking and diff and line is not None:
             new_lines, _ = diff_line_map(diff.get("diff", ""))
             line = int(line)
             if line in new_lines:
@@ -164,8 +171,17 @@ def post_inline(args):
             print(f"SKIPPED_DUPLICATE {where}")
             continue
         if args.dry_run:
-            mode = "INLINE" if anchored else "GENERAL"
+            mode = "INLINE" if anchored else ("GENERAL" if blocking else "NOTE")
             print(f"DRY_RUN {mode} {where} {json.dumps(payload.get('position', {}))}")
+            continue
+        if not blocking:
+            try:
+                result = glab_api([f"{api_root}/notes"], payload=payload)
+            except RuntimeError as error:
+                die(f"could not post the note for {where}: {error}")
+            note_id = (result or {}).get("id")
+            url = f"{mr_web}#note_{note_id}" if note_id else mr_web
+            print(f"NOTE_POSTED {where} {url}")
             continue
         try:
             result = glab_api([f"{api_root}/discussions"], payload=payload)
