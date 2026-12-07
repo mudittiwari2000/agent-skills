@@ -220,6 +220,17 @@ reviewer's explicit agreement, and then cite the post-rebase SHA. Check the
 remote's own rules before pushing — commit-message patterns, branch-name patterns —
 instead of discovering them from a rejection.
 
+**Sync with the target branch every round.** Do not wait for a reviewer to
+ask. Check `has_conflicts` and how far behind the target branch the MR is, in
+step 1. Then bring the target in before you push: merge it in during an active
+review; rebase only before the review starts. Resolve the conflicts, and re-run
+the branch's tests on the merged tree. If the user asks for a "rebase" during
+an active review, do the merge and say why: a rebase needs a force-push, which
+moves the head every open comment is anchored to. A counter the target moves
+(an app version, a migration number) must be re-derived from the target at
+merge time, not from the reviewer's comment: on a busy target the number they
+named may already be taken. Fetch the target again right before pushing.
+
 **Pushing to an approved MR.** Many projects reset approvals on every new commit.
 Before pushing to an approved MR, even a pure merge of the target branch, tell the
 user the approval will likely need redoing, and ask the reviewer to re-approve
@@ -336,6 +347,12 @@ A review round changes facts other people read. After the push:
 - Do not claim a gate passed that did not cover your files.
 
 ## Revision notes
+
+- **7 December 2026 (later)** — a round of three threads asked for version
+  0.12.174 and then 0.12.175, while main had already reached 0.12.176. The user
+  also asked that the skill resolve conflicts itself. Added "Sync with the
+  target branch every round": merge rather than rebase while the review is
+  active, and re-derive moving counters from the target at merge time.
 
 - **7 December 2026** — a reviewer commented on a draft MR with no reviewers
   set: the request had been sent but nobody said `sent`. Added the send-step
