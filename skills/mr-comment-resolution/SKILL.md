@@ -317,6 +317,10 @@ A review round changes facts other people read. After the push:
 - If the **Jira state or QA record** no longer matches the code, say so; add a
   one-line Jira comment only if the trail would otherwise mislead.
 - Link any new ticket from the MR, and report its key and URL to the user.
+- **Check the review request's send step ran.** If a review request was sent
+  (the reviewer's comment is evidence) but the MR still has no reviewers or is
+  still a draft, the send step was missed. Run mr-review-request's section 5
+  from the sent message: reviewers, reasons note, ready.
 
 ## Guardrails
 
@@ -332,6 +336,10 @@ A review round changes facts other people read. After the push:
 - Do not claim a gate passed that did not cover your files.
 
 ## Revision notes
+
+- **7 December 2026** — a reviewer commented on a draft MR with no reviewers
+  set: the request had been sent but nobody said `sent`. Added the send-step
+  check to step 9.
 
 - **30 November 2026** — a gate failed on S1192 after a clean local run: the
   plugin's recommended set leaves `no-duplicate-string` off, and the literal
