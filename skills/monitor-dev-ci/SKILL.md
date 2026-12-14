@@ -308,6 +308,8 @@ then one message with only the tag message.
 
 `notify.py` writes the "Ready to copy" line itself for every `--copy` message,
 so don't also pass it as a `--line`; the alert would show it twice.
+It also puts the status emoji (from `--status`) in front of `--headline`, so
+leave the emoji out of the headline text, or it shows twice.
 
 On failure, the first line names the failed job and links its log, and the
 new-tag link carries "don't create it until the deploy is fixed".

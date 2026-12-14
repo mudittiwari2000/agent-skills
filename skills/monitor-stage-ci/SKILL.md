@@ -333,6 +333,8 @@ When step 7b prepared a testing request, the stage alert carries it in the
 shape `agent-alerts` gives (people with reasons as plain text, an "Open
 <channel>, draft ready" button, the text to copy). Post with
 `../agent-alerts/scripts/notify.py`.
+It puts the status emoji (from `--status`) in front of `--headline`, so leave
+the emoji out of the headline text, or it shows twice.
 
 When QA runs after the move, send a second alert when it finishes, with its
 verdict and evidence link.
