@@ -181,8 +181,10 @@ commands, from where the repo runs them:
   still not the gate, though: the ESLint plugin is a subset of the server's rules
   (its README says so). The server also runs rules it adopts from other plugins,
   above all typescript-eslint (`prefer-nullish-coalescing` is S6606,
-  `no-unnecessary-type-assertion` S4325, `prefer-optional-chain` S6582), and
-  eslint-plugin-react and unicorn. When the plugin's own rules come back clean
+  `no-unnecessary-type-assertion` S4325, `prefer-optional-chain` S6582),
+  eslint-plugin-jsx-a11y (`no-noninteractive-tabindex` is S6845), and
+  eslint-plugin-react and unicorn. For JSX files, run jsx-a11y and react from
+  the start, not only after a gate surprise. When the plugin's own rules come back clean
   but the gate still fails, run those plugins base against head too and look at
   what changed between the two heads; a review fix (`??` swapped for `||`) can
   be the new issue. Read the project's scanner config (`sonar.exclusions`) to
@@ -347,6 +349,13 @@ A review round changes facts other people read. After the push:
 - Do not claim a gate passed that did not cover your files.
 
 ## Revision notes
+
+- **15 December 2026** — a local run of sonarjs and typescript-eslint came back
+  clean, but the next gate run still failed on S6845 (`tabIndex` on a focusable
+  `span` used as a tooltip trigger). That rule comes from jsx-a11y. jsx-a11y and
+  react are now part of the first local run for JSX files. In the same round,
+  main took the MR's version number twice; the "re-derive from the target"
+  rule caught both.
 
 - **7 December 2026 (later)** — a round of three threads asked for version
   0.12.174 and then 0.12.175, while main had already reached 0.12.176. The user
