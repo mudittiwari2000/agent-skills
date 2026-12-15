@@ -8,9 +8,9 @@ Call `slack_read_canvas` with canvas_id "{canvas_id}". Copy the canvas's markdow
 ## 2. Agent desk commands
 `slack_read_channel` channel {desk_id}, oldest {oldest}. For every message whose author is {owner_id} (skip bot posts and anyone else), emit an item with kind "desk_command" and the message text exactly as written.
 
-## 3. Messages to the owner
-`slack_search_public_and_private` with channel_types "im,mpim", filters "after:{oldest_date}", include_bots false, sort timestamp. Keep messages with ts > {oldest} whose author is not {owner_id}, in conversations that include the owner. Emit kind "dm".
-Then search keywords ["<@{owner_id}>"] with filters "after:{oldest_date}" across all channel types. For each message with ts > {oldest} not written by the owner, emit kind "mention".
+## 3. Messages to the owner (DMs: {include_dms})
+Only if DMs says "yes": `slack_search_public_and_private` with channel_types "im,mpim", filters "after:{oldest_date}", include_bots false, sort timestamp. Keep messages with ts > {oldest} whose author is not {owner_id}, in conversations that include the owner. Emit kind "dm".
+Always: search keywords ["<@{owner_id}>"] with filters "after:{oldest_date}" across all channel types. For each message with ts > {oldest} not written by the owner, emit kind "mention".
 
 ## 4. Watched channels
 For each entry in {watch}: `slack_read_channel` with oldest {oldest}. Emit an item when:

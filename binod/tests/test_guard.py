@@ -1,7 +1,7 @@
 import json,subprocess,os,sys
 G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os").path.dirname(__file__),"..","hooks","guard.py")
 def run(tool,inp,allow="",job="7"):
-    env={**os.environ,"BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
+    env={**os.environ,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
     if not job: env.pop("BINOD_JOB")
     r=subprocess.run([sys.executable,G],input=json.dumps({"tool_name":tool,"tool_input":inp}),capture_output=True,text=True,env=env)
     return "DENY" if "deny" in r.stdout else "allow"
@@ -31,7 +31,8 @@ cases=[
  ("slack draft ok", run("mcp__claude_ai_Slack__slack_send_message_draft",{"message":"x"},"slack_draft"),"allow"),
  ("slack send no perm", run("mcp__claude_ai_Slack__slack_send_message",{"message":"🤖 Agent Binod x"},"slack_draft"),"DENY"),
  ("slack send no discl", run("mcp__claude_ai_Slack__slack_send_message",{"message":"x"},"slack_send"),"DENY"),
- ("slack send discl", run("mcp__claude_ai_Slack__slack_send_message",{"message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"allow"),
+ ("slack send discl", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"C0PLAT","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"allow"),
+ ("slack send off-list", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0SOMEDM","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"DENY"),
  ("ask user", run("AskUserQuestion",{}),"DENY"),
  ("cron", run("CronCreate",{}),"DENY"),
  ("edit settings", run("Edit",{"file_path":"/tmp/x/.claude/settings.json"}),"DENY"),

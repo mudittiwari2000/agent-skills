@@ -155,6 +155,11 @@ def check_tool(name, inp):
             need("slack_draft", "A Slack draft")
         elif tool in ("slack_send_message", "slack_schedule_message"):
             need("slack_send", "A Slack message")
+            send_ok = set(filter(None, os.environ.get("BINOD_SEND_ALLOW", "").split(",")))
+            dest = str(inp.get("channel_id") or inp.get("channel") or "")
+            if dest not in send_ok:
+                decide(f"Binod may send only in its own reply list ({', '.join(sorted(send_ok)) or 'empty'}); "
+                       f"'{dest}' is not on it. Leave an unsent draft instead, or finish needs_approval.")
             need_disclosure(inp.get("message") or inp.get("text") or blob, "A Slack message")
         elif re.search(r"(add_reaction|create_canvas|update_canvas)", tool):
             need("slack_send", f"Slack {tool}")

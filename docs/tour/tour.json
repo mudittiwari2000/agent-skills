@@ -1,5 +1,5 @@
 {
-  "asOf": "2026-12-07",
+  "asOf": "2026-12-15",
   "repo": "https://github.com/mudittiwari2000/agent-skills",
   "intro": "Grounded engineering-workflow skills for AI coding agents. Each one checks claims against the real code, pipeline or ticket before it reports, and leaves the judgement calls (and anything sent to other people) to you. Pick a stage to see the skills for that part of delivery, or search for a tool or task.",
   "harnesses": [
@@ -494,6 +494,42 @@
           {
             "title": "One new or generalised skill a week",
             "why": "From the Next skills tab."
+          }
+        ]
+      },
+      {
+        "title": "Agent Binod: the skills, run for you",
+        "when": "15 Dec 2026",
+        "goal": "An always-on local agent (binod/) runs these skills when GitLab, Slack or Jira says there is work, and you control it from your phone through Slack.",
+        "tasks": [
+          {
+            "title": "GitLab sensor with no model calls, and a Haiku intake scan for Slack, Jira and the control canvas",
+            "why": "A model is called only when there is something to do.",
+            "done": true
+          },
+          {
+            "title": "Queue with dedup, per-target locks, concurrency cap, work hours, shadow/live and per-workflow autonomy",
+            "why": "Reviews and monitors run themselves; comment fixes wait for 'approve N'; ship-it runs only when you ask.",
+            "done": true
+          },
+          {
+            "title": "Guard hook loaded only into worker sessions",
+            "why": "Blocks merges, approvals, tags, protected pushes and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts. 35 tests.",
+            "done": true
+          },
+          {
+            "title": "Slack canvas as the control dashboard, parsed deterministically",
+            "why": "Edit channels, people, autonomy and allowlists from a phone; bad lines are reported and the last good settings stay.",
+            "done": true
+          },
+          {
+            "title": "Work log plus a weekly review",
+            "why": "Finds what you still do by hand that Binod could take over.",
+            "done": true
+          },
+          {
+            "title": "A day in shadow mode, then live",
+            "why": "Read what it would have run before letting it act."
           }
         ]
       }

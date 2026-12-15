@@ -24,7 +24,7 @@
   "worker_permission_mode": "bypassPermissions",
   "watch_channels": [],
   "people": {
-    "mode": "everyone",
+    "mode": "allowlist",
     "allow": [],
     "deny": []
   },
@@ -137,5 +137,6 @@
       "allow": [],
       "prompt": "Weekly Agent Binod review. Read the work log (BINOD_STATE/worklog.jsonl, last 7 days) and the job history (sqlite BINOD_STATE/binod.db, table jobs). Report: what the user did by hand that Binod could have done, which jobs failed or needed rework and why, cost per workflow, and the top 3 concrete automation or rule changes to make next. Finish done with that as the summary."
     }
-  }
+  },
+  "binod_send": []
 }

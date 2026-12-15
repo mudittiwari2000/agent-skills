@@ -379,6 +379,7 @@ def scan(con, prof, cfg) -> None:
         owner_id=prof["slack_user_id"], desk_id=prof["slack_desk_channel_id"],
         oldest=oldest, oldest_date=dt.datetime.fromtimestamp(last - 90).strftime("%Y-%m-%d"),
         watch=json.dumps(cfg["watch_channels"]), canvas_id=prof.get("control_canvas_id") or "",
+        include_dms="yes" if (cfg["people"].get("mode") == "everyone" or cfg["people"].get("allow")) else "no",
         include_jira="yes" if (scan_n % max(1, cfg.get("jira_every_n_scans", 3)) == 0 and cfg["jira"].get("enabled")) else "no",
         jira_projects=", ".join(cfg["jira"].get("projects", [])),
     )
@@ -406,8 +407,13 @@ def scan(con, prof, cfg) -> None:
                 notify(prof, "blocked", "Control canvas: fix these lines (last good settings stay in force)",
                        lines=["• " + e for e in errs[:15]])
         else:
-            apply_dashboard_config(con, prof, cfg, new)
-            cfg = load_config()
+            # The scan model copies the canvas text; apply a change only when two scans in a
+            # row return identical settings, so a copying slip never changes policy.
+            digest = json.dumps(new, sort_keys=True)
+            if meta_get(con, "canvas_pending") == digest:
+                apply_dashboard_config(con, prof, cfg, new)
+                cfg = load_config()
+            meta_set(con, "canvas_pending", digest)
     elif prof.get("control_canvas_id"):
         log(f"scan: canvas not read: {res.get('notes')}")
     for it in res.get("items", []):
@@ -472,9 +478,14 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "mr-review", it["mr_url"].rstrip("/"), key=f"review-slack:{it['mr_url']}",
                 source="slack", payload=payload)
     elif kind in ("dm", "mention", "jira_mention"):
-        if it.get("from_id") and not person_allowed(cfg, it["from_id"]):
-            log(f"ignored {kind} from denied/unlisted {it.get('from_name')}")
-            return
+        watched = {c["id"] for c in cfg.get("watch_channels", []) if c.get("purpose") in ("questions", "all")}
+        uid = it.get("from_id") or ""
+        if any(x.get("id") == uid for x in cfg["people"].get("deny", [])):
+            log(f"ignored {kind} from denied {it.get('from_name')}"); return
+        # Watched channels are handled for anyone not denied; DMs and mentions elsewhere
+        # only for people the user allowed (default: nobody).
+        if not (kind == "mention" and it.get("channel_id") in watched) and not person_allowed(cfg, uid):
+            log(f"ignored {kind} from unlisted {it.get('from_name')}"); return
         target = it.get("permalink") or f"{it['channel_id']}:{it['ts']}"
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
@@ -643,7 +654,8 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
            "--append-system-prompt", system]
     cmd += ["--resume", resume] if resume else ["--session-id", sid, "--name", f"Binod #{j['id']} · {j['workflow']} · {short(j['target'])}"]
     env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
-           "BINOD_ALLOW": j["allow"] or ""}
+           "BINOD_ALLOW": j["allow"] or "",
+           "BINOD_SEND_ALLOW": ",".join(c["id"] for c in cfg.get("binod_send", []) if c.get("id"))}
     return cmd, env, sid
 
 
@@ -746,6 +758,18 @@ def auth_check(con, prof) -> None:
         notify_once(con, prof, "auth-expiring", "waiting", f"Claude sign-in ends in {days} day(s): run `/login` on the laptop")
 
 
+def due_reminders(con, prof) -> None:
+    rems = meta_get(con, "reminders", [])
+    keep = []
+    for r in rems:
+        if r["at"] <= iso():
+            notify(prof, "waiting", f"Reminder: {r['text']}")
+        else:
+            keep.append(r)
+    if len(keep) != len(rems):
+        meta_set(con, "reminders", keep)
+
+
 def recover_orphans(con) -> None:
     """Jobs left 'running' by a previous daemon go back to the queue (resumed in place)."""
     for j in con.execute("SELECT id, session_id FROM jobs WHERE status='running'").fetchall():
@@ -779,6 +803,7 @@ def watch() -> None:
                 scan(con, prof, cfg)
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
                 next_scan = t + gap * 60
+            due_reminders(con, prof)
             dispatch(con, prof, load_config())
         except Exception as e:  # noqa: BLE001
             log(f"loop error: {e!r} {getattr(e, 'filename', '') or ''}")
@@ -815,6 +840,12 @@ def main() -> None:
         set_cfg(prof, mode=a.args[0])
     elif c == "config":
         print(json.dumps(cfg, indent=2))
+    elif c == "remind":  # remind 2026-12-16T15:30:00+00:00 "text"
+        rems = meta_get(con, "reminders", [])
+        rems.append({"at": dt.datetime.fromisoformat(a.args[0]).astimezone(dt.timezone.utc).isoformat(timespec="seconds"),
+                     "text": " ".join(a.args[1:])})
+        meta_set(con, "reminders", rems)
+        print(rems[-1])
     elif c == "notify-test":
         notify(prof, "ok", "Binod notify test", lines=["If you see this on your phone, alerts work."])
     elif c == "once":  # one dispatch pass, blocking until started jobs finish (for testing)

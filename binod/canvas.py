@@ -30,12 +30,19 @@ ID_RE = re.compile(r"\b([UWCDG][A-Z0-9]{6,})\b")
 
 # ───────── render ─────────
 
+def _esc(c):
+    t = str(c).replace("|", "/").replace("\n", " ").strip()
+    # Canvas reads #, >, -, +, * and "1." as Markdown at the start of a cell.
+    t = re.sub(r"^([#>+*-])", r"\\\1", t)
+    return re.sub(r"^(\d+)\.", r"\1\\.", t)
+
+
 def _row(cells):
-    return "| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |"
+    return "| " + " | ".join(_esc(c) for c in cells) + " |"
 
 
 def _table(head, rows):
-    out = [_row(head), _row(["---"] * len(head))]
+    out = [_row(head), "| " + " | ".join(["---"] * len(head)) + " |"]
     out += [_row(r) for r in rows] or [_row([""] * len(head))]
     return "\n".join(out)
 
@@ -62,9 +69,15 @@ def render(cfg: dict) -> str:
         "Purpose: review-requests (MR review asks start a review), questions (likely-for-you messages get a draft), all.",
         _table(["Channel id", "Name", "Purpose"], [[c.get("id", ""), c.get("name", ""), c.get("purpose", "")]
                                                     for c in cfg.get("watch_channels", [])]),
+        "# Binod may reply in",
+        "The only channels or DMs where Binod may send a message itself (posts carry the 🤖 Agent Binod line). "
+        "Everywhere else it leaves unsent drafts for you. Binod's alerts to the agent desk use the bot and are separate.",
+        _table(["Id", "Name"], [[c.get("id", ""), c.get("name", "")] for c in cfg.get("binod_send", [])]),
         "# People",
-        f"- Handle: {p.get('mode', 'everyone')}",
-        "Handle is everyone (all except Deny) or allowlist (only Allow). Applies to DMs and mentions Binod investigates.",
+        f"- Handle: {p.get('mode', 'allowlist')}",
+        "Whose DMs (and @mentions outside watched channels) Binod investigates and drafts replies to. "
+        "allowlist = only the people under Allow (empty = no DMs); everyone = everybody except Deny. "
+        "Messages in watched channels are handled for anyone not under Deny.",
         "## Allow", _table(["Slack user id", "Name"], [[x.get("id", ""), x.get("name", "")] for x in p.get("allow", [])]),
         "## Deny", _table(["Slack user id", "Name"], [[x.get("id", ""), x.get("name", "")] for x in p.get("deny", [])]),
         "# GitLab",
@@ -181,7 +194,7 @@ def _hhmm(v, where, errs):
 def parse(md: str, known_workflows=None) -> tuple[dict, list[str]]:
     errs: list[str] = []
     S = _sections(md)
-    need = ["schedule and limits", "watched channels", "people", "gitlab", "workflows", "slack send allowlist"]
+    need = ["schedule and limits", "watched channels", "binod may reply in", "people", "gitlab", "workflows", "slack send allowlist"]
     missing = [n for n in need if n not in S]
     if missing:
         return {}, [f"missing heading(s): {', '.join(missing)}"]
@@ -223,8 +236,18 @@ def parse(md: str, known_workflows=None) -> tuple[dict, list[str]]:
             errs.append(f"Watched channels {r[0]}: purpose '{r[2]}' (use {', '.join(sorted(PURPOSES))})"); continue
         cfg["watch_channels"].append({"id": cid.group(1), "name": r[1], "purpose": purpose})
 
+    cfg["binod_send"] = []
+    for r in _table_rows(S["binod may reply in"]):
+        r += [""] * 2
+        if not any(r[:2]):
+            continue
+        did = ID_RE.search(r[0])
+        if not did:
+            errs.append(f"Binod may reply in: '{r[0]}' is not a channel or DM id"); continue
+        cfg["binod_send"].append({"id": did.group(1), "name": r[1]})
+
     pkv = _kv(S["people"])
-    mode = (pkv.get("handle") or "everyone").lower()
+    mode = (pkv.get("handle") or "allowlist").lower()
     if mode not in ("everyone", "allowlist"):
         errs.append(f"People handle: '{mode}' (use everyone or allowlist)"); mode = "everyone"
     people = {"mode": mode, "allow": [], "deny": []}
