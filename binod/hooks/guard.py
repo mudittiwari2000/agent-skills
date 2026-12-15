@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""PreToolUse guard for Agent Binod worker sessions.
+
+Loaded only through `claude --settings binod/worker-settings.json`, and a no-op
+unless BINOD_JOB is set, so interactive sessions are never affected.
+
+It classifies each tool call into a category and allows it only when the job's
+BINOD_ALLOW list includes that category:
+
+  git_push       git push (feature branches only; see ALWAYS_BLOCKED)
+  gitlab_write   MR notes, replies, resolves, MR create/update, glab api writes
+  jira_write     comments, transitions, field updates
+  slack_send     messages, replies, reactions, canvases (posts as the user)
+  slack_draft    unsent drafts the user sends themselves
+  artifact_write publishing or editing claude.ai artifacts
+  artifact_status  (scan only) dashboard status/ and commands/ documents
+
+Some actions are blocked for every job: merging or approving MRs, creating or
+pushing tags, pushing to protected branches, asking the user a question (no
+one is there), scheduling cron jobs, editing Binod's own config, hooks or the
+Slack allowlist, and writing the dashboard's config.
+
+Anything posted without the user reading it first (gitlab notes and replies,
+Slack messages, Jira comments) must carry the disclosure marker
+(BINOD_DISCLOSURE_MARKER, default "Agent Binod"). The mr-review posting scripts
+add it themselves from AGENT_DISCLOSURE; other routes are checked here.
+"""
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+JOB = os.environ.get("BINOD_JOB")
+ALLOW = set(filter(None, os.environ.get("BINOD_ALLOW", "").split(",")))
+MARKER = os.environ.get("BINOD_DISCLOSURE_MARKER", "Agent Binod")
+DASHBOARD = os.environ.get("BINOD_DASHBOARD_SLUG", "")
+PROTECTED = os.environ.get("BINOD_PROTECTED_BRANCHES", "main,master,develop").split(",")
+SELF_PATHS = [p for p in os.environ.get("BINOD_SELF_PATHS", "").split(":") if p] + [
+    "/.claude/settings.json", "/agent-skills/binod/", "slack-send-allowlist", "/.local/state/binod/config.json",
+]
+
+
+def decide(reason=None):
+    if reason:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": f"[Binod guard] {reason}"}}))
+    sys.exit(0)
+
+
+def need(cat, what):
+    if cat not in ALLOW:
+        decide(f"{what} needs '{cat}', which this job ({os.environ.get('BINOD_WORKFLOW')}) does not have. "
+               "Stop and finish with status needs_approval, describing exactly this action in approval_ask.")
+
+
+def need_disclosure(text, what):
+    if MARKER.lower() not in (text or "").lower():
+        line = os.environ.get("BINOD_DISCLOSURE_SLACK" if "Slack" in what else "AGENT_DISCLOSURE", "")
+        decide(f"{what} is posted without the user reading it first, so it must start with the disclosure "
+               f"line. Add this as the first line and retry: {line}")
+
+
+def referenced_files(cmd):
+    """Text of files a command posts from: body=@file, --input file, -F x=@file."""
+    out = []
+    for m in re.finditer(r"(?:=@|--input\s+)([^\s'\"]+)", cmd):
+        p = Path(os.path.expanduser(m.group(1)))
+        if m.group(1) != "-" and p.is_file() and p.stat().st_size < 2_000_000:
+            out.append(p.read_text(errors="ignore"))
+    return "\n".join(out)
+
+
+def check_bash(cmd):
+    # Normalise git global options (git -C dir / -c k=v / --git-dir=x) so "git -C x push" reads "git push".
+    c = " ".join(cmd.split())
+    c = re.sub(r"\bgit((?:\s+-[Cc]\s+\S+|\s+--(?:git-dir|work-tree|namespace)[=\s]\S+|\s+--no-pager|\s+--bare)+)\s+", "git ", c)
+    writes_self = re.search(r"(>|\btee\b|sed\s+-i|\bmv\b|\bcp\b|\brm\b|\bjq\b.*>|chmod)", c)
+    if writes_self and any(p in c for p in SELF_PATHS):
+        decide("Binod jobs may not change Binod's config, hooks, settings or the Slack allowlist.")
+    if re.search(r"\bgit\s+tag\b(?!\s+(-l|--list|-n|--contains|--points-at)\b)\s+\S", c) or \
+       re.search(r"\bgit\s+push\b.*(--tags|refs/tags/|--mirror)", c) or re.search(r"\bglab\s+release\s+create\b", c):
+        decide("Creating or pushing tags is the user's job (never create release tags).")
+    if re.search(r"\bglab\s+mr\s+(merge|approve|revoke)\b", c) or re.search(r"merge_requests/\d+/(merge|approve|unapprove)\b", c):
+        decide("Binod never merges or approves MRs; the user does.")
+    if re.search(r"\bgit\s+push\b.*\s(-f|--force)\b", c) and "--force-with-lease" not in c:
+        decide("Use --force-with-lease, never --force.")
+    if re.search(r"\bgit\s+push\b", c):
+        tokens = re.split(r"\s+", c[c.index("git push"):].split("&&")[0].split(";")[0])
+        if any(t.split(":")[-1] in PROTECTED for t in tokens[2:] if not t.startswith("-")):
+            decide("Pushing to a protected branch is never allowed.")
+        need("git_push", "git push")
+    if re.search(r"(gitlab_review\.py)\s+(post|inline)\b", c) and "--dry-run" not in c:
+        need("gitlab_write", "Posting a review to GitLab")
+        return  # the script adds the disclosure itself
+    if re.search(r"jira_review\.py\s+comment\b", c):
+        need("jira_write", "Posting a review comment to Jira")
+        return
+    glab_write = re.search(r"\bglab\s+mr\s+(note|create|update|close|reopen|comment)\b", c) or (
+        re.search(r"\bglab\s+api\b", c) and (
+            re.search(r"(-X|--method)\s*['\"]?(POST|PUT|PATCH|DELETE)", c, re.I) or
+            (re.search(r"\s(-f|-F|--field|--raw-field|--input)\s", c) and not re.search(r"(-X|--method)\s*['\"]?GET", c, re.I))))
+    if glab_write:
+        need("gitlab_write", "A GitLab write")
+        if re.search(r"(notes|discussions)\b|mr\s+note|mr\s+comment", c):
+            need_disclosure(c + "\n" + referenced_files(c), "A GitLab comment")
+    if re.search(r"\bcurl\b.*atlassian\.net.*(-X\s*(POST|PUT|DELETE)|--data|-d\s)", c, re.I):
+        need("jira_write", "A Jira write")
+    if re.search(r"\bcurl\b.*slack\.com/api/(chat\.|reactions\.)", c):
+        decide("Post to Slack through the Slack tools so the send guard sees it.")
+
+
+JIRA_READ = re.compile(r"__(get_|list_|search_|download_|validate_|health_check|qrspi_list|qrspi_download)")
+
+
+def check_tool(name, inp):
+    blob = json.dumps(inp)
+    if name == "AskUserQuestion":
+        decide("No one is at the terminal. Finish with status needs_approval and put your question in approval_ask.")
+    if name in ("CronCreate", "ScheduleWakeup", "RemoteTrigger", "EnterPlanMode"):
+        decide("Headless job: don't schedule. Finish with status waiting and recheck_in_s; Binod resumes this session.")
+    if name in ("Write", "Edit", "NotebookEdit"):
+        path = inp.get("file_path", "")
+        if any(p in path for p in SELF_PATHS):
+            decide("Binod jobs may not change Binod's config, hooks, settings or the Slack allowlist.")
+        return
+    if re.match(r"^mcp__[^_].*gitlab.*__", name, re.I):
+        tool = name.rsplit("__", 1)[1]
+        if tool in ("mr_merge",):
+            decide("Binod never merges MRs; the user does.")
+        if tool in ("mr_note", "mr_reply_to_discussion"):
+            need("gitlab_write", "A GitLab comment")
+            need_disclosure(blob, "A GitLab comment")
+        elif tool in ("mr_resolve_discussion", "mr_create"):
+            need("gitlab_write", f"GitLab {tool}")
+        return
+    if re.match(r"^mcp__[^_].*jira.*__", name, re.I):
+        if JIRA_READ.search(name):
+            return
+        need("jira_write", f"Jira {name.rsplit('__', 1)[1]}")
+        if name.endswith(("add_comment", "update_comment")):
+            need_disclosure(blob, "A Jira comment")
+        return
+    if "Atlassian" in name and re.search(r"(create|edit|update|add|transition|delete)", name.rsplit("__", 1)[1], re.I):
+        need("jira_write", "An Atlassian write")
+        if "comment" in name.lower():
+            need_disclosure(blob, "A Jira comment")
+        return
+    if name.startswith("mcp__claude_ai_Slack__"):
+        tool = name.rsplit("__", 1)[1]
+        if tool == "slack_send_message_draft":
+            need("slack_draft", "A Slack draft")
+        elif tool in ("slack_send_message", "slack_schedule_message"):
+            need("slack_send", "A Slack message")
+            need_disclosure(inp.get("message") or inp.get("text") or blob, "A Slack message")
+        elif re.search(r"(add_reaction|create_canvas|update_canvas)", tool):
+            need("slack_send", f"Slack {tool}")
+        return
+    if name.startswith("mcp__claude-artifacts__"):
+        tool = name.rsplit("__", 1)[1]
+        if tool == "db_write":
+            paths = [o.get("path", "") for o in inp.get("ops", [])]
+            slug = str(inp.get("slug", ""))
+            if DASHBOARD and DASHBOARD in slug:
+                if "artifact_status" in ALLOW and all(p.startswith(("status/", "commands/")) for p in paths):
+                    return
+                decide("Only the user edits the dashboard's config; jobs may write status/ and commands/ only (scan).")
+            need("artifact_write", "An artifact database write")
+        elif tool in ("publish_version", "publish_files", "edit_version", "delete_artifact", "declare_capabilities",
+                      "delete_asset", "upload_asset", "pin_artifact", "unpin_artifact"):
+            if DASHBOARD and DASHBOARD in json.dumps(inp):
+                decide("Jobs may not change the Binod dashboard page.")
+            need("artifact_write", f"Artifact {tool}")
+        return
+    if name.startswith("mcp__claude_ai_Claude_Docs__") and name.rsplit("__", 1)[1] in ("batch", "update", "create", "delete"):
+        need("artifact_write", "A Claude Docs write")
+
+
+def main():
+    if not JOB:
+        decide()
+    try:
+        ev = json.load(sys.stdin)
+    except Exception:  # noqa: BLE001
+        decide("guard could not read the tool call (fail closed)")
+    name, inp = ev.get("tool_name", ""), ev.get("tool_input") or {}
+    if name == "Bash":
+        check_bash(inp.get("command", ""))
+    else:
+        check_tool(name, inp)
+    decide()
+
+
+if __name__ == "__main__":
+    main()

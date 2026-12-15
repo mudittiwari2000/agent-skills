@@ -1,0 +1,37 @@
+{
+  "label": "agent desk",
+  "owner_name": "Alex",
+  "gitlab_username": "alex",
+  "slack_user_id": "U00000000",
+  "slack_desk_channel_id": "C00000000",
+  "claude_bin": "claude",
+  "work_dir": "~",
+  "control_canvas_id": "F00000000",
+  "notify": {
+    "webhook_cmd": [
+      "sh",
+      "-c",
+      "cat ~/.config/agent-desk/webhook_url"
+    ],
+    "script": "skills/agent-alerts/scripts/notify.py"
+  },
+  "slack_allowlist_path_cmd": null,
+  "disclosure": {
+    "marker": "Agent Binod",
+    "markdown": "🤖 *Auto-posted by Agent Binod, Alex's agent. Alex hasn't read this before it was posted and will follow up if needed.*",
+    "slack": "🤖 _[auto-reply from Agent Binod, Alex's agent. Alex will jump in if needed]_"
+  },
+  "scan_tools": [
+    "ToolSearch",
+    "mcp__claude_ai_Slack__slack_read_channel",
+    "mcp__claude_ai_Slack__slack_read_thread",
+    "mcp__claude_ai_Slack__slack_search_public_and_private",
+    "mcp__claude_ai_Slack__slack_read_user_profile",
+    "mcp__<your-jira-mcp>__search_issues",
+    "mcp__<your-jira-mcp>__get_comments",
+    "mcp__claude_ai_Slack__slack_read_canvas"
+  ],
+  "workflow_prompts": {
+    "ship-it": "/your-plugin:ship-it {target}\n\nThe user asked for this from the agent desk: \"{text}\". ..."
+  }
+}

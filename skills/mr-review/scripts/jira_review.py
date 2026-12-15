@@ -258,6 +258,9 @@ def main():
                 print(f"SKIPPED_DUPLICATE=comment:{comment.get('id', '')}")
                 return
 
+    disclosure = os.environ.get("AGENT_DISCLOSURE", "").strip()  # set by unattended agent runners
+    if disclosure and disclosure not in report:
+        report = f"{disclosure}\n\n{report}"
     document = markdown_to_adf(report, args.mr_title, args.mr_url, short_sha)
     comment = client.add_comment(key, document)
     print(f"POSTED_COMMENT_ID={comment.get('id', '')}")

@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""Agent Binod: an always-on local agent that runs your daily engineering skills.
+
+Three layers, cheapest first:
+
+  sensors     GitLab is polled with `glab api` (no model calls). Slack, Jira and
+              the control dashboard are read by a short, read-mostly Haiku run
+              ("scan") every few minutes, because those are only reachable
+              through Claude connectors.
+  dispatcher  Events become jobs in a SQLite queue: deduplicated, locked per
+              target, capped in concurrency, gated by work hours, pause, mode
+              (shadow|live) and each workflow's autonomy.
+  workers     Each job is a full, unmodified `claude -p` session (never --bare),
+              so plugins, hooks, skills, connectors and auto-memory all load.
+              A worker ends with a structured verdict: done, waiting (the
+              dispatcher resumes the same session later), needs_approval (you
+              approve from Slack or the dashboard, then the session resumes with
+              wider permissions) or blocked/failed.
+
+Hard limits are enforced by hooks/guard.py, loaded only into worker sessions
+through --settings, so interactive sessions are unaffected.
+
+Usage:
+  binod.py watch                 run forever (tmux / Task Scheduler start this)
+  binod.py tick                  one GitLab poll
+  binod.py scan                  one Slack/Jira/dashboard scan
+  binod.py status                health, queue and recent jobs
+  binod.py run WORKFLOW TARGET [--text T]   enqueue by hand (bypasses dedup)
+  binod.py approve ID | reject ID
+  binod.py pause | resume | mode shadow|live
+  binod.py config                print the effective config as JSON
+  binod.py notify-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+STATE = Path(os.environ.get("BINOD_STATE", Path.home() / ".local/state/binod"))
+OVERLAY = Path(os.environ.get("AGENT_SKILLS_OVERLAY", Path.home() / ".config/agent-skills/overlay"))
+PROFILE_PATH = Path(os.environ.get("BINOD_PROFILE", OVERLAY / "overlays/binod/profile.json"))
+CONFIG_PATH = STATE / "config.json"           # mirror of the dashboard's config/main
+RUNTIME_PATH = STATE / "runtime.json"         # paused / mode: changed by commands only, never by config sync
+RUNTIME_KEYS = ("paused", "mode")
+DB_PATH = STATE / "binod.db"
+LOGS = STATE / "logs"
+HEARTBEAT = STATE / "heartbeat"
+
+TERMINAL = {"done", "failed", "blocked", "rejected", "skipped", "shadow", "notified"}
+ACTIVE = {"queued", "running", "sleeping", "awaiting_approval"}
+
+
+# ───────────────────────── config ─────────────────────────
+
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_profile() -> dict:
+    """Machine/org facts (ids, paths, commands). Never edited from the dashboard."""
+    if not PROFILE_PATH.exists():
+        sys.exit(f"binod: no profile at {PROFILE_PATH}; copy binod/profile.example.json there")
+    return json.loads(PROFILE_PATH.read_text())
+
+
+def load_config() -> dict:
+    """Policy the user controls from the dashboard (lists, autonomy, hours)."""
+    cfg = json.loads((HERE / "config.default.json").read_text())
+    if CONFIG_PATH.exists():
+        cfg = deep_merge(cfg, json.loads(CONFIG_PATH.read_text()))
+    if RUNTIME_PATH.exists():
+        cfg.update(json.loads(RUNTIME_PATH.read_text()))
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True))
+    tmp.replace(CONFIG_PATH)
+
+
+# ───────────────────────── state db ─────────────────────────
+
+def db() -> sqlite3.Connection:
+    STATE.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(exist_ok=True)
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, at TEXT);
+        CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS jobs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          workflow TEXT, target TEXT, lock TEXT, source TEXT, payload TEXT,
+          status TEXT, session_id TEXT, allow TEXT, prompt TEXT,
+          created TEXT, started TEXT, finished TEXT, wake_at TEXT,
+          summary TEXT, approval_ask TEXT, links TEXT,
+          cost_usd REAL DEFAULT 0, turns INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, pid INTEGER
+        );
+        """
+    )
+    return con
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso(t: dt.datetime | None = None) -> str:
+    return (t or now()).isoformat(timespec="seconds")
+
+
+def meta_get(con, k, default=None):
+    r = con.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+    return json.loads(r["v"]) if r else default
+
+
+def meta_set(con, k, v):
+    con.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (k, json.dumps(v)))
+    con.commit()
+
+
+def seen(con, key) -> bool:
+    return con.execute("SELECT 1 FROM seen WHERE key=?", (key,)).fetchone() is not None
+
+
+def mark_seen(con, key):
+    con.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (key, iso()))
+    con.commit()
+
+
+# ───────────────────────── notify ─────────────────────────
+
+def notify(prof: dict, status: str, headline: str, lines=(), links=(), code=None) -> None:
+    """Post to the agent desk through agent-alerts' notify.py (bot webhook pings the phone)."""
+    n = prof.get("notify", {})
+    script = (HERE.parent / n.get("script", "skills/agent-alerts/scripts/notify.py")).resolve()
+    try:
+        url = subprocess.run(n["webhook_cmd"], capture_output=True, text=True, timeout=20).stdout.strip()
+    except Exception as e:  # noqa: BLE001
+        log(f"notify: webhook lookup failed: {e}")
+        return
+    if not url:
+        log("notify: empty webhook url")
+        return
+    cmd = [sys.executable, str(script), "--skill", "binod", "--repo", prof.get("label", "agent desk"),
+           "--status", status, "--headline", headline[:300]]
+    for ln in lines:
+        cmd += ["--line", str(ln)[:2900]]
+    for label, href in links:
+        cmd += ["--link", f"{label}={href}"]
+    if code:
+        cmd += ["--code", code[0], code[1][:2900]]
+    r = subprocess.run(cmd, env={**os.environ, "NOTIFY_WEBHOOK_URL": url}, capture_output=True, text=True)
+    if r.returncode:
+        log(f"notify failed: {r.stdout.strip()} {r.stderr.strip()}")
+
+
+def log(msg: str) -> None:
+    LOGS.mkdir(parents=True, exist_ok=True)
+    line = f"{iso()} {msg}"
+    with open(LOGS / "binod.log", "a") as f:
+        f.write(line + "\n")
+    if sys.stderr.isatty():
+        print(line, file=sys.stderr)
+
+
+# ───────────────────────── policy ─────────────────────────
+
+def in_work_hours(cfg: dict) -> bool:
+    wh = cfg["work_hours"]
+    t = dt.datetime.now(ZoneInfo(wh["tz"]))
+    if t.isoweekday() not in wh["days"]:
+        return False
+    return wh["start"] <= t.strftime("%H:%M") < wh["end"]
+
+
+def person_allowed(cfg: dict, user_id: str) -> bool:
+    p = cfg["people"]
+    if any(x.get("id") == user_id for x in p.get("deny", [])):
+        return False
+    if p.get("mode", "everyone") == "allowlist":
+        return any(x.get("id") == user_id for x in p.get("allow", []))
+    return True
+
+
+def gitlab_allowed(cfg: dict, mr: dict) -> bool:
+    g = cfg["gitlab"]
+    path = mr.get("references", {}).get("full", "") or mr.get("web_url", "")
+    if any(p and p in path for p in g.get("projects_deny", [])):
+        return False
+    if g.get("projects_allow") and not any(p in path for p in g["projects_allow"]):
+        return False
+    if (mr.get("author") or {}).get("username") in g.get("authors_deny", []):
+        return False
+    if g.get("skip_drafts", True) and (mr.get("draft") or mr.get("work_in_progress")):
+        return False
+    return True
+
+
+# ───────────────────────── enqueue ─────────────────────────
+
+def enqueue(con, prof, cfg, workflow, target, key=None, source="gitlab", payload=None, force=False) -> int | None:
+    wf = cfg["workflows"].get(workflow)
+    if not wf:
+        log(f"unknown workflow {workflow}")
+        return None
+    if key and not force:
+        if seen(con, key):
+            return None
+        mark_seen(con, key)
+    if not wf.get("enabled", True) and not force:
+        log(f"skip disabled {workflow} {target}")
+        return None
+    lock = f"{workflow}:{target}"
+    if not force and con.execute(
+        "SELECT 1 FROM jobs WHERE lock=? AND status IN ('queued','running','sleeping','awaiting_approval')", (lock,)
+    ).fetchone():
+        log(f"skip duplicate active {lock}")
+        return None
+
+    autonomy = wf.get("autonomy", "notify")
+    status = "queued"
+    if cfg.get("mode", "shadow") == "shadow" and not force:
+        status = "shadow"
+    elif autonomy == "notify" and not force:
+        status = "notified"
+    cur = con.execute(
+        "INSERT INTO jobs (workflow,target,lock,source,payload,status,allow,created) VALUES (?,?,?,?,?,?,?,?)",
+        (workflow, target, lock, source, json.dumps(payload or {}), status,
+         ",".join(wf.get("allow", []) if autonomy == "auto" else
+                  [c for c in wf.get("allow", []) if c == "slack_draft"]), iso()),
+    )
+    con.commit()
+    jid = cur.lastrowid
+    log(f"job {jid} {workflow} {target} -> {status}")
+    if status in ("shadow", "notified"):
+        verb = "would run" if status == "shadow" else "needs you"
+        txt = (payload or {}).get("text", "")
+        notify(prof, "waiting", f"#{jid} {verb}: {workflow} · {short(target)}",
+               lines=[f"source: {source}"] + ([f"“{txt[:400]}”"] if txt else []) +
+               (["Shadow mode: nothing ran. Say `run {}` in the desk to run it.".format(jid)] if status == "shadow" else []),
+               links=[("Open", target)] if target.startswith("http") else [])
+    return jid
+
+
+def short(target: str) -> str:
+    m = re.search(r"/([^/]+)/-/merge_requests/(\d+)", target)
+    return f"{m.group(1)}!{m.group(2)}" if m else target[:80]
+
+
+# ───────────────────────── GitLab sensor ─────────────────────────
+
+def glab(path: str):
+    r = subprocess.run(["glab", "api", path], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(f"glab api {path}: {r.stderr.strip()[:300]}")
+    return json.loads(r.stdout or "null")
+
+
+def gitlab_tick(con, prof, cfg) -> int:
+    me = prof["gitlab_username"]
+    seeding = not meta_get(con, "gitlab_seeded", False)
+    events: list[tuple] = []  # (workflow, target, key, payload)
+
+    # 1. MRs where I am a reviewer: new, or new commits since the last review.
+    if cfg["workflows"]["mr-review"].get("enabled", True):
+        for mr in glab(f"merge_requests?scope=all&state=opened&reviewer_username={me}&per_page=100"):
+            if (mr.get("author") or {}).get("username") == me or not gitlab_allowed(cfg, mr):
+                continue
+            events.append(("mr-review", mr["web_url"], f"review:{mr['web_url']}:{mr.get('sha')}",
+                           {"title": mr["title"], "author": mr["author"]["name"]}))
+
+    # 2. My open MRs: new unresolved threads from someone else.
+    mine = glab(f"merge_requests?scope=all&state=opened&author_username={me}&per_page=100")
+    for mr in mine:
+        try:
+            discs = glab(f"projects/{mr['project_id']}/merge_requests/{mr['iid']}/discussions?per_page=100")
+        except RuntimeError as e:
+            log(str(e))
+            continue
+        open_ids = [
+            n["id"] for d in discs for n in d.get("notes", [])
+            if n.get("resolvable") and not n.get("resolved") and not n.get("system")
+            and (n.get("author") or {}).get("username") != me
+        ]
+        if open_ids:
+            events.append(("mr-comments", mr["web_url"], f"comments:{mr['web_url']}:{max(open_ids)}",
+                           {"title": mr["title"], "open_threads": len(open_ids)}))
+
+    # 3. My MRs merged recently -> follow to dev.
+    since = (now() - dt.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for mr in glab(f"merge_requests?scope=all&state=merged&author_username={me}&updated_after={since}&per_page=50"):
+        events.append(("monitor-dev-ci", mr["web_url"], f"merged:{mr['web_url']}", {"title": mr["title"]}))
+
+    # 4. Tags I pushed -> follow to stage.
+    uid = meta_get(con, "gitlab_uid") or glab("user")["id"]
+    meta_set(con, "gitlab_uid", uid)
+    day = (now() - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    for ev in glab(f"users/{uid}/events?action=pushed&after={day}&per_page=100"):
+        pd = ev.get("push_data") or {}
+        if pd.get("ref_type") == "tag" and pd.get("action") == "created":
+            proj = ev.get("project_id")
+            events.append(("monitor-stage-ci", f"{pd['ref']}", f"tag:{proj}:{pd['ref']}", {"project_id": proj}))
+
+    if seeding:
+        for _, _, key, _ in events:
+            mark_seen(con, key)
+        meta_set(con, "gitlab_seeded", True)
+        log(f"gitlab: seeded {len(events)} existing events (nothing enqueued on first run)")
+        return 0
+    n = 0
+    for wf, target, key, payload in events:
+        if enqueue(con, prof, cfg, wf, target, key=key, source="gitlab", payload=payload):
+            n += 1
+    meta_set(con, "last_gitlab", iso())
+    return n
+
+
+# ───────────────────────── Slack / Jira / dashboard scan ─────────────────────────
+
+SCAN_SCHEMA = {
+    "type": "object",
+    "required": ["items", "canvas_markdown"],
+    "properties": {
+        "canvas_markdown": {"type": ["string", "null"]},
+        "items": {"type": "array", "items": {"type": "object", "required": ["kind", "channel_id", "ts"], "properties": {
+            "kind": {"enum": ["desk_command", "dm", "mention", "review_request", "jira_mention"]},
+            "channel_id": {"type": "string"}, "ts": {"type": "string"}, "thread_ts": {"type": ["string", "null"]},
+            "from_id": {"type": ["string", "null"]}, "from_name": {"type": ["string", "null"]},
+            "text": {"type": "string"}, "permalink": {"type": ["string", "null"]},
+            "mr_url": {"type": ["string", "null"]}, "jira_key": {"type": ["string", "null"]}}}},
+        "notes": {"type": ["string", "null"]},
+    },
+}
+
+
+def status_snapshot(con, cfg) -> dict:
+    rows = con.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 25").fetchall()
+    today = dt.date.today().isoformat()
+    spent = con.execute("SELECT COALESCE(SUM(cost_usd),0) s FROM jobs WHERE created >= ?", (today,)).fetchone()["s"]
+    return {
+        "updated": iso(), "mode": cfg.get("mode"), "paused": cfg.get("paused"),
+        "health": {"heartbeat": HEARTBEAT.read_text().strip() if HEARTBEAT.exists() else None,
+                   "last_gitlab": meta_get(con, "last_gitlab"), "last_scan": meta_get(con, "last_scan"),
+                   "auth_ends": meta_get(con, "auth_ends")},
+        "spent_today_usd": round(spent, 2),
+        "jobs": [{"id": r["id"], "workflow": r["workflow"], "target": r["target"], "status": r["status"],
+                  "created": r["created"], "summary": (r["summary"] or "")[:600],
+                  "approval_ask": r["approval_ask"], "cost_usd": round(r["cost_usd"] or 0, 2)} for r in rows],
+    }
+
+
+def scan(con, prof, cfg) -> None:
+    last = meta_get(con, "last_scan_epoch") or (time.time() - 30 * 60)
+    oldest = f"{last - 90:.6f}"  # overlap; dedup by channel:ts
+    scan_n = (meta_get(con, "scan_count") or 0) + 1
+    tmpl = (HERE / "prompts/scan.md").read_text()
+    prompt = tmpl.format(
+        owner_id=prof["slack_user_id"], desk_id=prof["slack_desk_channel_id"],
+        oldest=oldest, oldest_date=dt.datetime.fromtimestamp(last - 90).strftime("%Y-%m-%d"),
+        watch=json.dumps(cfg["watch_channels"]), canvas_id=prof.get("control_canvas_id") or "",
+        include_jira="yes" if (scan_n % max(1, cfg.get("jira_every_n_scans", 3)) == 0 and cfg["jira"].get("enabled")) else "no",
+        jira_projects=", ".join(cfg["jira"].get("projects", [])),
+    )
+    tools = ",".join(prof["scan_tools"])
+    out = run_claude(prompt, model=cfg.get("scan_model", "haiku"), schema=SCAN_SCHEMA, allowed=tools,
+                     permission_mode="dontAsk", name=None, job_env={"BINOD_JOB": "scan", "BINOD_ALLOW": ""},
+                     timeout=420, log_name=f"scan-{int(time.time())}")
+    meta_set(con, "scan_count", scan_n)
+    if out is None:
+        notify_once(con, prof, "scan-failed", "failed", "Slack/dashboard scan failed (see logs)")
+        return
+    res = out.get("structured") or {}
+    meta_set(con, "last_scan_epoch", time.time())
+    meta_set(con, "last_scan", iso())
+
+    # control canvas -> validated config (last good config stays on any error)
+    md = res.get("canvas_markdown")
+    if md:
+        import canvas as cv
+        new, errs = cv.parse(md, set(cfg["workflows"]))
+        if errs:
+            key = "canvas-errs:" + "|".join(errs)
+            if not seen(con, key):
+                mark_seen(con, key)
+                notify(prof, "blocked", "Control canvas: fix these lines (last good settings stay in force)",
+                       lines=["• " + e for e in errs[:15]])
+        else:
+            apply_dashboard_config(con, prof, cfg, new)
+            cfg = load_config()
+    elif prof.get("control_canvas_id"):
+        log(f"scan: canvas not read: {res.get('notes')}")
+    for it in res.get("items", []):
+        key = f"slack:{it['channel_id']}:{it['ts']}"
+        if seen(con, key):
+            continue
+        mark_seen(con, key)
+        handle_item(con, prof, cfg, it)
+
+
+def notify_once(con, prof, key, status, headline):
+    k = f"notified:{key}:{dt.date.today()}"
+    if not seen(con, k):
+        mark_seen(con, k)
+        notify(prof, status, headline)
+
+
+def apply_dashboard_config(con, prof, cfg, new: dict) -> None:
+    new = {k: v for k, v in new.items() if k not in RUNTIME_KEYS + ("updated_at",)}
+    old = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+    if json.dumps(new, sort_keys=True) == json.dumps(old, sort_keys=True):
+        return
+    save_config(new)
+    changed = sorted(k for k in set(new) | set(old) if json.dumps(new.get(k), sort_keys=True) != json.dumps(old.get(k), sort_keys=True))
+    log(f"config updated from control canvas: {changed}")
+    if "slack_allowlist" in changed:
+        sync_slack_allowlist(prof, new.get("slack_allowlist") or {})
+    notify(prof, "ok", "Settings updated from the control canvas", lines=[", ".join(changed)])
+
+
+def sync_slack_allowlist(prof, lists: dict) -> None:
+    """Mirror dashboard always/drafts lists into the Slack send-guard allowlist.
+    self/once/used stay untouched; only the user edits the dashboard."""
+    path_cmd = prof.get("slack_allowlist_path_cmd")
+    if not path_cmd:
+        return
+    p = Path(subprocess.run(path_cmd, capture_output=True, text=True).stdout.strip())
+    if not p.exists():
+        return
+    cur = json.loads(p.read_text())
+    stamp = dt.date.today().isoformat()
+    for k in ("always", "drafts"):
+        if k in lists:
+            prev = {e.get("id"): e for e in cur.get(k, [])}
+            cur[k] = [{**prev.get(e["id"], {"granted": stamp, "by": "user (control canvas)"}), **{x: v for x, v in e.items() if v}}
+                      for e in lists[k]]
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cur, indent=2))
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+    log("slack allowlist synced from dashboard")
+
+
+def handle_item(con, prof, cfg, it: dict) -> None:
+    kind = it["kind"]
+    payload = {k: it.get(k) for k in ("channel_id", "ts", "thread_ts", "from_id", "from_name", "text", "permalink")}
+    if kind == "desk_command":
+        if it.get("from_id") != prof["slack_user_id"]:
+            return
+        handle_command(con, prof, cfg, it.get("text", ""), payload, source="desk")
+    elif kind == "review_request" and it.get("mr_url"):
+        enqueue(con, prof, cfg, "mr-review", it["mr_url"].rstrip("/"), key=f"review-slack:{it['mr_url']}",
+                source="slack", payload=payload)
+    elif kind in ("dm", "mention", "jira_mention"):
+        if it.get("from_id") and not person_allowed(cfg, it["from_id"]):
+            log(f"ignored {kind} from denied/unlisted {it.get('from_name')}")
+            return
+        target = it.get("permalink") or f"{it['channel_id']}:{it['ts']}"
+        enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
+
+
+DESK_RE = re.compile(r"^\s*(approve|go|reject|no|run|pause|resume|status|mode|ship|review|cancel)\b\s*(.*)$", re.I | re.S)
+
+
+def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> None:
+    text = (text or "").strip()
+    m = DESK_RE.match(text)
+    verb, rest = (m.group(1).lower(), m.group(2).strip()) if m else ("", text)
+    num = re.match(r"#?(\d+)\b", rest)
+    if verb in ("approve", "go") and num:
+        approve(con, prof, int(num.group(1)))
+    elif verb in ("reject", "no", "cancel") and num:
+        reject(con, prof, int(num.group(1)))
+    elif verb == "run" and num:
+        promote(con, prof, int(num.group(1)))
+    elif verb == "pause":
+        set_cfg(prof, paused=True); notify(prof, "ok", "Paused. Running jobs finish; nothing new starts.")
+    elif verb == "resume":
+        set_cfg(prof, paused=False); notify(prof, "ok", "Resumed.")
+    elif verb == "mode" and rest in ("shadow", "live"):
+        set_cfg(prof, mode=rest); notify(prof, "ok", f"Mode: {rest}")
+    elif verb == "status":
+        s = status_snapshot(con, load_config())
+        lines = [f"mode {s['mode']} · paused {s['paused']} · spent today ${s['spent_today_usd']}"]
+        lines += [f"#{j['id']} {j['workflow']} {short(j['target'])}: {j['status']}" for j in s["jobs"][:10]]
+        notify(prof, "ok", "Binod status", lines=lines)
+    elif verb == "ship" and rest:
+        enqueue(con, prof, cfg, "ship-it", rest.split()[0].upper(), source=source, payload={**payload, "text": text}, force=True)
+    elif verb == "review" and rest.startswith("http"):
+        enqueue(con, prof, cfg, "mr-review", rest.split()[0], source=source, payload=payload, force=True)
+    elif text:
+        # Free text: a full worker session handles it like a prompt typed in the terminal.
+        enqueue(con, prof, cfg, "command", f"desk:{payload.get('ts') or uuid.uuid4().hex[:8]}",
+                source=source, payload={**payload, "text": text}, force=True)
+
+
+def set_cfg(prof, **kv):
+    """Runtime switches (paused, mode). The dashboard shows them from status/main."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    rt = json.loads(RUNTIME_PATH.read_text()) if RUNTIME_PATH.exists() else {}
+    rt.update({k: v for k, v in kv.items() if k in RUNTIME_KEYS})
+    RUNTIME_PATH.write_text(json.dumps(rt))
+
+
+# ───────────────────────── approvals ─────────────────────────
+
+def approve(con, prof, jid: int):
+    j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    if not j or j["status"] != "awaiting_approval":
+        notify(prof, "blocked", f"#{jid} is not waiting for approval"); return
+    wf = load_config()["workflows"][j["workflow"]]
+    allow = ",".join(sorted(set(filter(None, (j["allow"] or "").split(","))) | set(wf.get("allow", []))
+                            | set(wf.get("approve_allow", []))))
+    con.execute("UPDATE jobs SET status='queued', allow=?, prompt=? WHERE id=?",
+                (allow, f"APPROVED by the user. Do exactly what you asked approval for: {j['approval_ask']}\n"
+                        "Then finish with your verdict as before.", jid))
+    con.commit()
+    notify(prof, "ok", f"#{jid} approved, resuming")
+
+
+def reject(con, prof, jid: int):
+    con.execute("UPDATE jobs SET status='rejected', finished=? WHERE id=? AND status IN ('awaiting_approval','queued','sleeping','shadow')", (iso(), jid))
+    con.commit()
+    notify(prof, "ok", f"#{jid} rejected")
+
+
+def promote(con, prof, jid: int):
+    """Run a job that shadow mode or notify-only autonomy held back."""
+    con.execute("UPDATE jobs SET status='queued' WHERE id=? AND status IN ('shadow','notified')", (jid,))
+    con.commit()
+    notify(prof, "ok", f"#{jid} queued")
+
+
+# ───────────────────────── workers ─────────────────────────
+
+WORKER_SCHEMA = {
+    "type": "object",
+    "required": ["status", "summary"],
+    "properties": {
+        "status": {"enum": ["done", "waiting", "needs_approval", "blocked", "failed"]},
+        "summary": {"type": "string", "description": "<=5 short bullets, Slack mrkdwn"},
+        "recheck_in_s": {"type": ["integer", "null"]},
+        "approval_ask": {"type": ["string", "null"], "description": "exactly what will happen on approval"},
+        "links": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}},
+    },
+}
+
+
+def build_prompt(cfg, j) -> str:
+    wf = cfg["workflows"][j["workflow"]]
+    p = json.loads(j["payload"] or "{}")
+    tmpl = load_profile().get("workflow_prompts", {}).get(j["workflow"]) or wf["prompt"]
+    return tmpl.format(target=j["target"], text=p.get("text", ""), permalink=p.get("permalink", ""),
+                               from_name=p.get("from_name", ""), channel_id=p.get("channel_id", ""),
+                               ts=p.get("ts", ""), thread_ts=p.get("thread_ts") or p.get("ts", ""))
+
+
+def run_claude(prompt, *, model, schema, allowed=None, permission_mode="bypassPermissions", name=None,
+               session_id=None, resume=None, job_env=None, timeout=3600, log_name="job", system=None):
+    prof = load_profile()
+    cmd = [prof.get("claude_bin", "claude"), "-p", prompt, "--model", model, "--output-format", "json",
+           "--json-schema", json.dumps(schema), "--permission-mode", permission_mode,
+           "--permission-prompts", "none", "--settings", str(HERE / "worker-settings.json")]
+    if allowed:
+        cmd += ["--allowedTools", allowed]
+    if name:
+        cmd += ["--name", name]
+    if resume:
+        cmd += ["--resume", resume]
+    elif session_id:
+        cmd += ["--session-id", session_id]
+    if system:
+        cmd += ["--append-system-prompt", system]
+    env = {**os.environ, **profile_env(prof), **(job_env or {})}
+    logf = LOGS / f"{log_name}.json"
+    try:
+        r = subprocess.run(cmd, cwd=os.path.expanduser(prof.get("work_dir", "~")), env=env, capture_output=True,
+                           text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        log(f"{log_name}: timeout after {timeout}s")
+        return None
+    logf.write_text(r.stdout + ("\n--- stderr ---\n" + r.stderr if r.stderr else ""))
+    try:
+        data = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        log(f"{log_name}: exit {r.returncode}, unparseable output; see {logf}")
+        return None
+    structured = data.get("structured_output")
+    if structured is None:
+        try:
+            structured = json.loads(re.search(r"\{.*\}", data.get("result", ""), re.S).group(0))
+        except Exception:  # noqa: BLE001
+            structured = None
+    return {"raw": data, "structured": structured, "cost": data.get("total_cost_usd", 0) or 0,
+            "turns": data.get("num_turns", 0) or 0, "session_id": data.get("session_id")}
+
+
+def profile_env(prof) -> dict:
+    d = prof.get("disclosure", {})
+    return {"AGENT_DISCLOSURE": d.get("markdown", ""), "BINOD_DISCLOSURE_SLACK": d.get("slack", ""),
+            "BINOD_DISCLOSURE_MARKER": d.get("marker", "Agent Binod"),
+            "BINOD_DASHBOARD_SLUG": prof.get("dashboard_slug") or "", "BINOD_STATE": str(STATE),
+            "BINOD_HOOKS": str(HERE / "hooks")}
+
+
+def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
+    """Build the argv for a worker (run non-blocking with Popen)."""
+    wf = cfg["workflows"][j["workflow"]]
+    system = (HERE / "prompts/worker.md").read_text().format(
+        job_id=j["id"], workflow=j["workflow"], allow=j["allow"] or "(read-only: no external writes)",
+        approve_allow=",".join(sorted(set(wf.get("allow", [])) | set(wf.get("approve_allow", [])))) or "(none)",
+        owner=prof.get("owner_name", "the user"))
+    if wf.get("autonomy") == "approve" and not j["prompt"]:
+        system += ("\nThis workflow is set to 'approve': do all the preparation, then finish with needs_approval "
+                   "before any push, post or send.\n")
+    resume = j["session_id"] if j["prompt"] else None
+    prompt = j["prompt"] or build_prompt(cfg, j)
+    sid = j["session_id"] or str(uuid.uuid4())
+    cmd = [prof.get("claude_bin", "claude"), "-p", prompt, "--model", wf.get("model", "opus"),
+           "--output-format", "json", "--json-schema", json.dumps(WORKER_SCHEMA),
+           "--permission-mode", cfg.get("worker_permission_mode", "bypassPermissions"),
+           "--permission-prompts", "none", "--settings", str(HERE / "worker-settings.json"),
+           "--append-system-prompt", system]
+    cmd += ["--resume", resume] if resume else ["--session-id", sid, "--name", f"Binod #{j['id']} · {j['workflow']} · {short(j['target'])}"]
+    env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
+           "BINOD_ALLOW": j["allow"] or ""}
+    return cmd, env, sid
+
+
+RUNNING: dict[int, tuple[subprocess.Popen, float, Path]] = {}
+
+
+def dispatch(con, prof, cfg) -> None:
+    # finish
+    for jid, (proc, started, logf) in list(RUNNING.items()):
+        timeout = cfg["workflows"].get(con.execute("SELECT workflow FROM jobs WHERE id=?", (jid,)).fetchone()["workflow"], {}).get("timeout_min", 60) * 60
+        if proc.poll() is None:
+            if time.time() - started > timeout:
+                proc.kill(); log(f"job {jid} killed after {timeout}s")
+            continue
+        del RUNNING[jid]
+        finish(con, prof, jid, logf)
+    # wake sleepers
+    con.execute("UPDATE jobs SET status='queued' WHERE status='sleeping' AND wake_at <= ?", (iso(),))
+    con.commit()
+    if cfg.get("paused"):
+        return
+    spent = con.execute("SELECT COALESCE(SUM(cost_usd),0) s FROM jobs WHERE created >= ?", (dt.date.today().isoformat(),)).fetchone()["s"]
+    if spent >= cfg.get("daily_budget_usd", 1e9):
+        notify_once(con, prof, "budget", "blocked", f"Daily budget reached (${spent:.0f}); new jobs wait until tomorrow")
+        return
+    free = cfg.get("max_workers", 3) - len(RUNNING)
+    if free <= 0:
+        return
+    busy = {r["lock"] for r in con.execute("SELECT lock FROM jobs WHERE status='running'")}
+    for j in con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id").fetchall():
+        if free <= 0:
+            break
+        if j["lock"] in busy:
+            continue
+        wf = cfg["workflows"].get(j["workflow"], {})
+        if wf.get("work_hours_only") and not in_work_hours(cfg):
+            continue
+        cmd, env, sid = worker_cmd(prof, cfg, j)
+        logf = LOGS / f"job-{j['id']}-{j['attempts'] + 1}.json"
+        out, err = open(logf, "w"), open(logf.with_suffix(".err"), "w")
+        proc = subprocess.Popen(cmd, cwd=os.path.expanduser(prof.get("work_dir", "~")), env=env, stdout=out,
+                                stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
+        RUNNING[j["id"]] = (proc, time.time(), logf)
+        con.execute("UPDATE jobs SET status='running', session_id=?, started=COALESCE(started,?), attempts=attempts+1, pid=?, prompt=NULL WHERE id=?",
+                    (sid, iso(), proc.pid, j["id"]))
+        con.commit()
+        busy.add(j["lock"]); free -= 1
+        log(f"job {j['id']} started pid {proc.pid}")
+
+
+def finish(con, prof, jid, logf: Path) -> None:
+    j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    text = logf.read_text()
+    try:
+        data = json.loads(text[text.index("{"):])
+    except Exception:  # noqa: BLE001
+        data = {}
+    v = data.get("structured_output")
+    if v is None:
+        try:
+            v = json.loads(re.search(r"\{.*\}", data.get("result", ""), re.S).group(0))
+        except Exception:  # noqa: BLE001
+            v = {"status": "failed", "summary": f"No verdict; see {logf.name}"}
+    cost = (j["cost_usd"] or 0) + (data.get("total_cost_usd") or 0)
+    status = v.get("status", "failed")
+    links = [(l.get("label", "link"), l["url"]) for l in v.get("links") or [] if str(l.get("url", "")).startswith("https://")]
+    upd = dict(summary=v.get("summary", ""), cost_usd=cost, turns=(j["turns"] or 0) + (data.get("num_turns") or 0),
+               links=json.dumps(links), approval_ask=v.get("approval_ask"))
+    head = f"#{jid} {j['workflow']} · {short(j['target'])}"
+    if status == "waiting" and (j["attempts"] or 0) < 40:
+        wake = now() + dt.timedelta(seconds=max(60, min(3600, v.get("recheck_in_s") or 300)))
+        upd.update(status="sleeping", wake_at=iso(wake),
+                   prompt="Recheck now and continue where you left off. Same rules; finish with a verdict.")
+    elif status == "needs_approval":
+        upd.update(status="awaiting_approval")
+        notify(prof, "waiting", f"{head}: needs your OK",
+               lines=[v.get("summary", ""), f"*On approval:* {v.get('approval_ask') or '?'}",
+                      f"Reply `approve {jid}` or `reject {jid}` here, or use the dashboard."], links=links)
+    else:
+        upd.update(status="done" if status == "done" else ("blocked" if status == "blocked" else "failed"), finished=iso())
+        notify(prof, {"done": "ok", "blocked": "blocked"}.get(status, "failed"), f"{head}: {status}",
+               lines=[v.get("summary", "")], links=links)
+    sets = ", ".join(f"{k}=?" for k in upd)
+    con.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*upd.values(), jid))
+    con.commit()
+    log(f"job {jid} -> {upd['status']} (${cost:.2f})")
+
+
+# ───────────────────────── health ─────────────────────────
+
+def auth_check(con, prof) -> None:
+    r = subprocess.run([prof.get("claude_bin", "claude"), "auth", "status", "--text"], capture_output=True, text=True)
+    m = re.search(r"Sign-in ends:.*?(\d{4}-\d{2}-\d{2})", r.stdout)
+    if not m:
+        notify_once(con, prof, "auth", "failed", "Claude login looks invalid: run `claude` then `/login` on the laptop")
+        return
+    meta_set(con, "auth_ends", m.group(1))
+    days = (dt.date.fromisoformat(m.group(1)) - dt.date.today()).days
+    if days <= 3:
+        notify_once(con, prof, "auth-expiring", "waiting", f"Claude sign-in ends in {days} day(s): run `/login` on the laptop")
+
+
+def recover_orphans(con) -> None:
+    """Jobs left 'running' by a previous daemon go back to the queue (resumed in place)."""
+    for j in con.execute("SELECT id, session_id FROM jobs WHERE status='running'").fetchall():
+        con.execute("UPDATE jobs SET status='queued', prompt=? WHERE id=?",
+                    ("Binod restarted while you were working. Check what you already did, continue, and finish with a verdict.", j["id"]))
+    con.commit()
+
+
+def watch() -> None:
+    prof, con = load_profile(), db()
+    lockf = open(STATE / "watch.lock", "w")
+    import fcntl
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("binod: another watcher is running")
+    recover_orphans(con)
+    log("watcher started")
+    notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
+    next_gl = next_scan = next_auth = 0.0
+    while True:
+        cfg = load_config()
+        t = time.time()
+        HEARTBEAT.write_text(iso())
+        try:
+            if t >= next_auth:
+                auth_check(con, prof); next_auth = t + 6 * 3600
+            if t >= next_gl and not cfg.get("paused"):
+                gitlab_tick(con, prof, cfg); next_gl = t + cfg.get("gitlab_interval_min", 3) * 60
+            if t >= next_scan:
+                scan(con, prof, cfg)
+                gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
+                next_scan = t + gap * 60
+            dispatch(con, prof, load_config())
+        except Exception as e:  # noqa: BLE001
+            log(f"loop error: {e!r} {getattr(e, 'filename', '') or ''}")
+            notify_once(con, prof, f"loop-{type(e).__name__}", "failed", f"Watcher error: {e!r}"[:280])
+        time.sleep(15)
+
+
+# ───────────────────────── CLI ─────────────────────────
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd")
+    ap.add_argument("args", nargs="*")
+    ap.add_argument("--text", default="")
+    a = ap.parse_args()
+    prof, con, cfg = load_profile(), db(), load_config()
+    c = a.cmd
+    if c == "watch":
+        watch()
+    elif c == "tick":
+        print(gitlab_tick(con, prof, cfg), "enqueued")
+    elif c == "scan":
+        scan(con, prof, cfg)
+    elif c == "status":
+        print(json.dumps(status_snapshot(con, cfg), indent=2))
+    elif c == "run":
+        wf, target = a.args[0], a.args[1]
+        print(enqueue(con, prof, cfg, wf, target, source="cli", payload={"text": a.text}, force=True))
+    elif c in ("approve", "reject"):
+        (approve if c == "approve" else reject)(con, prof, int(a.args[0]))
+    elif c in ("pause", "resume"):
+        set_cfg(prof, paused=(c == "pause"))
+    elif c == "mode":
+        set_cfg(prof, mode=a.args[0])
+    elif c == "config":
+        print(json.dumps(cfg, indent=2))
+    elif c == "notify-test":
+        notify(prof, "ok", "Binod notify test", lines=["If you see this on your phone, alerts work."])
+    elif c == "once":  # one dispatch pass, blocking until started jobs finish (for testing)
+        dispatch(con, prof, cfg)
+        while RUNNING:
+            time.sleep(5); dispatch(con, prof, load_config())
+    else:
+        ap.error(f"unknown command {c}")
+
+
+if __name__ == "__main__":
+    main()

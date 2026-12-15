@@ -10,6 +10,7 @@ Two modes:
 
 import argparse
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -19,6 +20,13 @@ from review_common import die, ensure_current_head, ensure_current_head_metadata
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 PER_PAGE = 100
+
+
+def disclose(body):
+    """Prefix AGENT_DISCLOSURE, which an unattended agent runner sets, so readers
+    can see an agent posted this without a human reading it first."""
+    line = os.environ.get("AGENT_DISCLOSURE", "").strip()
+    return f"{line}\n\n{body}" if line and line not in body else body
 
 
 def glab_api(args, payload=None, timeout=60):
@@ -133,7 +141,7 @@ def post_inline(args):
     print(f"MR_IID={iid}")
     print(f"CURRENT_MR_HEAD={current}")
     for item in comments:
-        path, line, body = item.get("path"), item.get("line"), item["body"].strip()
+        path, line, body = item.get("path"), item.get("line"), disclose(item["body"].strip())
         # Blocking findings are resolvable discussions (on their line when it
         # is in the diff), so a "resolve all threads" rule holds the merge
         # until they are dealt with. Non-blocking ones are plain MR notes:
@@ -221,7 +229,7 @@ def post_note(args):
     # Blocking findings get their own resolvable threads (`inline`).
     api_root = f"projects/{quote(project, safe='')}/merge_requests/{iid}"
     mr_web = args.mr_url.split("#")[0].rstrip("/")
-    body = report.strip()
+    body = disclose(report.strip())
     if not args.repost:
         for note in paged(f"{api_root}/notes"):
             if note.get("body", "").strip() == body:

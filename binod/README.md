@@ -1,0 +1,90 @@
+# Agent Binod
+
+An always-on agent that runs on your own machine and does your daily engineering workflows for you, using the skills in this repo and any Claude Code plugin you already use. You control it from your phone through Slack.
+
+It uses only the unmodified `claude` CLI on a Claude subscription. Every job is a normal Claude Code session, never `--bare`, so your plugins, MCP servers, claude.ai connectors, hooks, skills and auto-memory all load exactly as they do when you type. A job can be resumed from the terminal at any time with `claude --resume <session id>`.
+
+## How it works
+
+```
+GitLab ──glab api, every 3 min, no model calls──┐
+Slack DMs / mentions / review channels ─┐       │
+agent-desk commands, control canvas ────┼─ Haiku scan, every 5 min ──┤
+Jira mentions ──────────────────────────┘                            ▼
+                                       queue (SQLite): dedup · lock per MR/ticket · ≤3 at once
+                                       · work hours · pause · shadow/live · autonomy per workflow
+                                                                     ▼
+                                   claude -p worker (full session) + guard hook
+                                   verdict: done | waiting → resumed later
+                                            | needs_approval → "approve 12" | blocked | failed
+                                                                     ▼
+                                   agent desk alert (bot webhook → phone notification)
+```
+
+| Event | Workflow | Default autonomy |
+|---|---|---|
+| You're a reviewer on an MR, or it gets new commits | `mr-review` | auto: reviews and posts on the MR |
+| An MR review is requested in a watched channel | `mr-review` | auto |
+| New unresolved threads on your MR | `mr-comments` (mr-comment-resolution) | approve: fixes locally and drafts replies, then pushes and posts after `approve N` |
+| Your MR merges | `monitor-dev-ci` | auto |
+| You push a tag | `monitor-stage-ci` | auto |
+| A DM or @mention for you | `slack-ask` | auto: investigates, leaves an **unsent draft** reply |
+| `ship PROJ-123` in the desk | `ship-it` | auto, only when you ask; never picks tickets itself |
+| Anything else you type in the desk | `command` | auto: treated like a prompt in the terminal |
+| Weekly | `weekly-review` | reads the work log, proposes the next automations |
+
+### Safety, enforced by hooks rather than the prompt
+
+`hooks/guard.py` is loaded only into worker sessions (`--settings worker-settings.json`), so interactive sessions are unaffected. It allows a call only when the job's permissions include its category: `git_push`, `gitlab_write`, `jira_write`, `slack_send`, `slack_draft` or `artifact_write`.
+
+Some things are blocked for every job: merging or approving MRs, creating or pushing tags, pushing to protected branches, `--force` without lease, asking a question (nobody is there), scheduling crons, and editing Binod's config, hooks, settings or the Slack allowlist.
+
+**Disclosure.** Anything posted without you reading it first (MR notes and replies, Slack messages, Jira comments) must carry the disclosure line, for example `🤖 Auto-posted by Agent Binod, <you>'s agent…`. The guard refuses a post without it, and the review-posting scripts add it themselves from `AGENT_DISCLOSURE`. Drafts you send yourself carry no line.
+
+`python3 tests/test_guard.py` runs the guard's decision table.
+
+## Control from your phone
+
+In your agent-desk channel:
+
+| You type | Binod does |
+|---|---|
+| `status` | Mode, spend today, last 10 jobs |
+| `approve 12` / `reject 12` | Resumes job 12 with its approval permissions, or drops it |
+| `run 12` | Runs a job that shadow mode or `notify` autonomy held back |
+| `pause` / `resume` | Stops or restarts new jobs (running ones finish) |
+| `mode live` / `mode shadow` | Shadow mode tells you what it *would* run and runs nothing |
+| `ship PROJ-123` | Runs ship-it on that ticket |
+| `review <MR url>` | Reviews that MR now |
+| anything else | A full session handles it, e.g. "suggest stories about the billing page" |
+
+**Control canvas.** A Slack canvas in the desk channel holds the settings: watched channels and their purpose, people allow and deny lists, GitLab project and author filters, per-workflow enabled, autonomy, model, timeout and permissions, the Slack send allowlist, work hours, intervals and budget. Binod reads it at every scan and validates it with `canvas.py`, a deterministic parser. If a line is wrong it tells you which one and keeps the last good settings. `python3 canvas.py render config.json` prints a fresh canvas.
+
+## Setup
+
+1. Copy `profile.example.json` to `<overlay>/overlays/binod/profile.json` (or point `BINOD_PROFILE` at it). Fill in your GitLab username, Slack user id, desk channel id, the webhook lookup command, the disclosure lines and the control canvas id.
+2. Put your settings in `~/.local/state/binod/config.json`; `config.default.json` holds the defaults. Then render the canvas (`python3 canvas.py render ~/.local/state/binod/config.json`), paste it into a canvas in the desk channel, and put its id in the profile.
+3. Machine PATH goes in `~/.config/binod/env`. Start with `bin/binod-up` and watch with `tmux attach -t binod`.
+4. Start on boot:
+   - **WSL:** a Startup-folder `.vbs` that runs `wsl.exe -- bash -lc "…/binod-up --hold"`, plus `vmIdleTimeout=-1` in `.wslconfig` and no sleep on AC power.
+   - **macOS:** a launchd agent.
+   - **Linux:** a systemd user unit.
+5. Optional: register `hooks/worklog.py` for `UserPromptSubmit` and `PostToolUse` (matcher `Skill`) in your user settings. It feeds the weekly review.
+
+Run in shadow mode for a day, read the desk, then `mode live`.
+
+## Files
+
+`binod.py` (watcher, queue, workers, CLI) · `canvas.py` · `hooks/guard.py` · `hooks/worklog.py` · `worker-settings.json` · `prompts/worker.md` (rules appended to every job) · `prompts/scan.md` (the Haiku intake scan) · `config.default.json` · `bin/binod-up`.
+
+State lives in `~/.local/state/binod/`: `binod.db`, `config.json`, `runtime.json`, `worklog.jsonl`, `logs/`.
+
+## Compared with a cron'd `claude -p` prompt
+
+A common first version, like the Doby/Champak setup, runs one big prompt on Haiku every 10 minutes and keeps its send rules in the prompt. Binod differs in five ways:
+
+- It only calls a model when something happened (GitLab is polled for free).
+- Every job runs on the right model with the full skills.
+- It keeps each session, so waiting and approval resume with full context.
+- It enforces permissions and disclosure with hooks.
+- It learns from a work log what to automate next.

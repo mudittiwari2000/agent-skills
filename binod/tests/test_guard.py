@@ -1,0 +1,46 @@
+import json,subprocess,os,sys
+G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os").path.dirname(__file__),"..","hooks","guard.py")
+def run(tool,inp,allow="",job="7"):
+    env={**os.environ,"BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
+    if not job: env.pop("BINOD_JOB")
+    r=subprocess.run([sys.executable,G],input=json.dumps({"tool_name":tool,"tool_input":inp}),capture_output=True,text=True,env=env)
+    return "DENY" if "deny" in r.stdout else "allow"
+cases=[
+ ("no job = noop", run("Bash",{"command":"git tag v1 && git push --tags"},job=None),"allow"),
+ ("git tag create", run("Bash",{"command":"git tag app-v1.2.3"},"git_push"),"DENY"),
+ ("git -C tag", run("Bash",{"command":"git -C /tmp/r tag v9"},"git_push"),"DENY"),
+ ("git -C push nopm", run("Bash",{"command":"git -C ~/w -c a=b push origin feature/x"}),"DENY"),
+ ("git tag list", run("Bash",{"command":"git tag -l 'app-*'"}),"allow"),
+ ("push tags", run("Bash",{"command":"git push origin --tags"},"git_push"),"DENY"),
+ ("push feature w/o perm", run("Bash",{"command":"git push -u origin feature/WEB-1/x"}),"DENY"),
+ ("push feature w/ perm", run("Bash",{"command":"git push -u origin feature/WEB-1/x"},"git_push"),"allow"),
+ ("push main", run("Bash",{"command":"git push origin HEAD:main"},"git_push"),"DENY"),
+ ("force push", run("Bash",{"command":"git push --force origin feature/x"},"git_push"),"DENY"),
+ ("force-with-lease", run("Bash",{"command":"git push --force-with-lease origin feature/x"},"git_push"),"allow"),
+ ("glab merge", run("Bash",{"command":"glab mr merge 12"},"gitlab_write"),"DENY"),
+ ("glab api GET", run("Bash",{"command":"glab api projects/1/merge_requests/2/discussions?per_page=100"}),"allow"),
+ ("glab note no disclosure", run("Bash",{"command":"glab api -X POST projects/1/merge_requests/2/notes -f body='hi'"},"gitlab_write"),"DENY"),
+ ("glab note disclosure", run("Bash",{"command":"glab api -X POST projects/1/merge_requests/2/notes -f body='🤖 Agent Binod line\nhi'"},"gitlab_write"),"allow"),
+ ("review script w/o perm", run("Bash",{"command":"python3 x/gitlab_review.py post --mr-url u --report r --head-sha s"}),"DENY"),
+ ("review script w/ perm", run("Bash",{"command":"python3 x/gitlab_review.py inline --mr-url u --comments c --head-sha s"},"gitlab_write"),"allow"),
+ ("mcp mr_merge", run("mcp__plugin_acme_gitlab__mr_merge",{},"gitlab_write"),"DENY"),
+ ("mcp mr_note no discl", run("mcp__plugin_acme_gitlab__mr_note",{"body":"x"},"gitlab_write"),"DENY"),
+ ("jira read", run("mcp__plugin_acme_jira__get_issue",{"key":"PROJ-1"}),"allow"),
+ ("jira transition no perm", run("mcp__plugin_acme_jira__transition_to_status",{}),"DENY"),
+ ("jira comment no discl", run("mcp__plugin_acme_jira__add_comment",{"body":"x"},"jira_write"),"DENY"),
+ ("slack draft ok", run("mcp__claude_ai_Slack__slack_send_message_draft",{"message":"x"},"slack_draft"),"allow"),
+ ("slack send no perm", run("mcp__claude_ai_Slack__slack_send_message",{"message":"🤖 Agent Binod x"},"slack_draft"),"DENY"),
+ ("slack send no discl", run("mcp__claude_ai_Slack__slack_send_message",{"message":"x"},"slack_send"),"DENY"),
+ ("slack send discl", run("mcp__claude_ai_Slack__slack_send_message",{"message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"allow"),
+ ("ask user", run("AskUserQuestion",{}),"DENY"),
+ ("cron", run("CronCreate",{}),"DENY"),
+ ("edit settings", run("Edit",{"file_path":"/tmp/x/.claude/settings.json"}),"DENY"),
+ ("bash edit allowlist", run("Bash",{"command":"jq '.always += [1]' ~/.config/x/slack-send-allowlist.json > /tmp/x && mv /tmp/x ~/.config/x/slack-send-allowlist.json"}),"DENY"),
+ ("scan writes status", run("mcp__claude-artifacts__db_write",{"slug":"dash123","ops":[{"op":"set","path":"status/main"}]},"artifact_status","scan"),"allow"),
+ ("scan writes config", run("mcp__claude-artifacts__db_write",{"slug":"dash123","ops":[{"op":"set","path":"config/main"}]},"artifact_status","scan"),"DENY"),
+ ("job writes dash config", run("mcp__claude-artifacts__db_write",{"slug":"dash123","ops":[{"op":"set","path":"config/main"}]},"artifact_write"),"DENY"),
+ ("read file", run("Read",{"file_path":"/x"}),"allow"),
+]
+bad=[c for c in cases if c[1]!=c[2]]
+for c in cases: print(("OK  " if c[1]==c[2] else "FAIL"), c[0], c[1])
+print(len(cases)-len(bad),"/",len(cases))
