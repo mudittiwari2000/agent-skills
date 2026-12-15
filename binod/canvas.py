@@ -191,8 +191,22 @@ def _hhmm(v, where, errs):
     return None
 
 
+def _unwrap(md: str) -> str:
+    """Undo a model copying the canvas as a JSON string literal (escaped newlines, stray quotes)."""
+    if md.count("\n") < 3 and "\\n" in md:
+        start, end = md.find('"'), md.rfind('"')
+        if 0 <= start < end:
+            try:
+                return json.loads(md[start:end + 1])
+            except ValueError:
+                pass
+        return md.replace("\\n", "\n").replace('\\"', '"')
+    return md
+
+
 def parse(md: str, known_workflows=None) -> tuple[dict, list[str]]:
     errs: list[str] = []
+    md = _unwrap(md)
     S = _sections(md)
     need = ["schedule and limits", "watched channels", "binod may reply in", "people", "gitlab", "workflows", "slack send allowlist"]
     missing = [n for n in need if n not in S]
