@@ -745,6 +745,12 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
 
 
 BRANCH_WRITERS = {"mr-comments", "mr-conflicts", "mr-pipeline"}
+# Jobs that may re-bump an app version: one at a time per project, so two MRs never claim the same number.
+VERSION_BUMPERS = {"mr-conflicts"}
+
+
+def project_of(target: str) -> str:
+    return (target or "").split("/-/merge_requests/")[0]
 
 RUNNING: dict[int, tuple[subprocess.Popen, float, Path]] = {}
 
@@ -775,10 +781,13 @@ def dispatch(con, prof, cfg) -> None:
     busy = {r["lock"] for r in running}
     # Jobs that change an MR's branch take turns on the same MR, whatever the workflow.
     branch_busy = {r["target"] for r in running if r["workflow"] in BRANCH_WRITERS}
+    bump_busy = {project_of(r["target"]) for r in running if r["workflow"] in VERSION_BUMPERS}
     for j in con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id").fetchall():
         if free <= 0:
             break
         if j["lock"] in busy or (j["workflow"] in BRANCH_WRITERS and j["target"] in branch_busy):
+            continue
+        if j["workflow"] in VERSION_BUMPERS and project_of(j["target"]) in bump_busy:
             continue
         wf = cfg["workflows"].get(j["workflow"], {})
         if wf.get("work_hours_only") and not in_work_hours(cfg):
@@ -795,6 +804,8 @@ def dispatch(con, prof, cfg) -> None:
         busy.add(j["lock"]); free -= 1
         if j["workflow"] in BRANCH_WRITERS:
             branch_busy.add(j["target"])
+        if j["workflow"] in VERSION_BUMPERS:
+            bump_busy.add(project_of(j["target"]))
         log(f"job {j['id']} started pid {proc.pid}")
 
 

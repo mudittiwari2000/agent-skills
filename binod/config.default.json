@@ -144,29 +144,29 @@
     },
     "mr-conflicts": {
       "enabled": true,
-      "autonomy": "approve",
+      "autonomy": "auto",
       "model": "opus",
       "timeout_min": 60,
       "allow": [
-        "slack_draft"
+        "slack_draft",
+        "git_push",
+        "gitlab_write"
       ],
-      "approve_allow": [
-        "git_push"
-      ],
-      "prompt": "{target} (your MR) now conflicts with its target branch.\n\nIn the MR's worktree, merge the target branch in (don't rebase a branch others have reviewed). Resolve the conflicts. For version-bump conflicts follow the repo's rules: take the next free version after the target branch's and anything other open MRs already claim, and update every file that carries it (lockfiles included). Run the checks the repo's CI runs for the changed apps. Commit locally, don't push, then finish needs_approval with an approval_ask naming the merge commit, the new version and the check results. After approval, push."
+      "approve_allow": [],
+      "prompt": "{target} (your MR) now conflicts with its target branch.\n\nIn the MR's worktree, merge the target branch in (don't rebase a branch others have reviewed). Resolve the conflicts. For version-bump conflicts follow the repo's rules: take the next free version after the target branch's and anything other open MRs already claim, and update every file that carries it (lockfiles included). Run the checks the repo's CI runs for the changed apps, then commit.\n\nBefore pushing: git fetch, and if the target branch moved since your merge, merge it again and re-check the version against main and other open MRs. Push with a normal push (never force, never to a protected branch). After pushing, update anything the MR description says that is now wrong (for example its Version line) and finish done with the merge or fix commit, the new version and the check results. If a check fails and you can't fix it in this MR's scope, don't push; finish blocked with the failure."
     },
     "mr-pipeline": {
       "enabled": true,
-      "autonomy": "approve",
+      "autonomy": "auto",
       "model": "opus",
       "timeout_min": 60,
       "allow": [
-        "slack_draft"
+        "slack_draft",
+        "git_push",
+        "gitlab_write"
       ],
-      "approve_allow": [
-        "git_push"
-      ],
-      "prompt": "The latest pipeline on your MR {target} failed.\n\nRead the failed jobs' logs (glab ci view / glab api jobs/:id/trace). Classify each failure: code (this MR broke it), flaky or infra (passes on retry or fails on the target branch too), or config. Never retry, cancel or start pipelines; the user does that. For a code failure, fix it in the MR's worktree, run the same check locally, commit without pushing, then finish needs_approval with the fix in approval_ask; after approval, push. For flaky or infra, finish done with the evidence and say the user should retry the job."
+      "approve_allow": [],
+      "prompt": "The latest pipeline on your MR {target} failed.\n\nRead the failed jobs' logs (glab ci view / glab api jobs/:id/trace). Classify each failure: code (this MR broke it, including a test or spec on the target branch the MR must update), flaky or infra (passes on retry or fails on the target branch too), or config. Never retry, cancel or start pipelines, and never push an empty commit to re-run one; the user does that. For a code failure, fix it in the MR's worktree, run the same check locally, commit.\n\nBefore pushing: git fetch, and if the target branch moved since your merge, merge it again and re-check the version against main and other open MRs. Push with a normal push (never force, never to a protected branch). After pushing, update anything the MR description says that is now wrong (for example its Version line) and finish done with the merge or fix commit, the new version and the check results. If a check fails and you can't fix it in this MR's scope, don't push; finish blocked with the failure.\n\nFor flaky or infra, finish done with the evidence and the job link, and say the user should retry the job."
     }
   },
   "binod_send": []

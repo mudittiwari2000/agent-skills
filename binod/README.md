@@ -26,8 +26,8 @@ Jira mentions ──────────────────────
 | You're a reviewer on an MR, or it gets new commits | `mr-review` | auto: reviews and posts on the MR |
 | An MR review is requested in a watched channel | `mr-review` | auto |
 | New unresolved threads on your MR | `mr-comments` (mr-comment-resolution) | auto: fixes, pushes, replies on the MR and in the review thread (switch to approve on the canvas to hold pushes) |
-| Your ready MR conflicts with its target branch | `mr-conflicts` | approve: merges the target in and re-bumps the version locally, pushes after `approve N` |
-| Your ready MR's latest pipeline failed | `mr-pipeline` | approve: classifies the failure; fixes a code failure locally and pushes after `approve N`; never retries jobs |
+| Your ready MR conflicts with its target branch | `mr-conflicts` | auto: merges the target in, re-bumps the version, runs the checks and pushes (stops if a check fails) |
+| Your ready MR's latest pipeline failed | `mr-pipeline` | auto: classifies the failure, fixes and pushes a code failure; flaky or infra failures are reported for you to retry; never retries jobs |
 | Your MR merges | `monitor-dev-ci` | auto |
 | You push a tag | `monitor-stage-ci` | auto |
 | A DM or @mention for you | `slack-ask` | auto: investigates, leaves an **unsent draft** reply |
