@@ -1,5 +1,5 @@
 {
-  "asOf": "2026-12-15",
+  "asOf": "2026-12-16",
   "repo": "https://github.com/mudittiwari2000/agent-skills",
   "intro": "Grounded engineering-workflow skills for AI coding agents. Each one checks claims against the real code, pipeline or ticket before it reports, and leaves the judgement calls (and anything sent to other people) to you. Pick a stage to see the skills for that part of delivery, or search for a tool or task.",
   "harnesses": [
@@ -525,6 +525,16 @@
           {
             "title": "Work log plus a weekly review",
             "why": "Finds what you still do by hand that Binod could take over.",
+            "done": true
+          },
+          {
+            "title": "Comment rounds, review requests and testing requests end to end",
+            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line.",
+            "done": true
+          },
+          {
+            "title": "play N for manual CI jobs, plus conflict and failed-pipeline follow-ups",
+            "why": "The guard allows only the job ids you approved. Conflicts and failures get a fix prepared that waits for approve N.",
             "done": true
           },
           {
