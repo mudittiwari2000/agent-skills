@@ -170,9 +170,36 @@ def notify(prof: dict, status: str, headline: str, lines=(), links=(), code=None
         cmd += ["--link", f"{label}={href}"]
     if code:
         cmd += ["--code", code[0], code[1][:2900]]
+    if not _post(cmd, url):
+        with open(STATE / "notify_backlog.jsonl", "a") as f:
+            f.write(json.dumps(cmd) + "\n")
+
+
+def _post(cmd, url) -> bool:
     r = subprocess.run(cmd, env={**os.environ, "NOTIFY_WEBHOOK_URL": url}, capture_output=True, text=True)
     if r.returncode:
         log(f"notify failed: {r.stdout.strip()} {r.stderr.strip()}")
+    return not r.returncode
+
+
+def flush_notify_backlog(prof) -> None:
+    """Resend desk alerts that failed (network blips), oldest first; stop at the first failure."""
+    p = STATE / "notify_backlog.jsonl"
+    if not p.exists() or not p.stat().st_size:
+        return
+    cmds = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
+    try:
+        url = subprocess.run(prof["notify"]["webhook_cmd"], capture_output=True, text=True, timeout=20).stdout.strip()
+    except Exception:  # noqa: BLE001
+        return
+    sent = 0
+    for c in cmds:
+        if not url or not _post(c, url):
+            break
+        sent += 1
+    p.write_text("".join(json.dumps(c) + "\n" for c in cmds[sent:]))
+    if sent:
+        log(f"notify backlog: resent {sent}, {len(cmds) - sent} left")
 
 
 def log(msg: str) -> None:
@@ -232,6 +259,20 @@ def enqueue(con, prof, cfg, workflow, target, key=None, source="gitlab", payload
         log(f"skip disabled {workflow} {target}")
         return None
     lock = f"{workflow}:{target}"
+    if payload and payload.get("permalink"):
+        # A chat request for work Binod already queued from GitLab: attach the thread so the
+        # worker replies there (it raced the GitLab sensor, or arrived while the job waited).
+        for row in con.execute("SELECT id,payload FROM jobs WHERE lock=? AND status IN "
+                               "('queued','sleeping','awaiting_approval','shadow','notified')", (lock,)).fetchall():
+            old = json.loads(row[1] or "{}")
+            if not old.get("permalink"):
+                con.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps({**payload, **old,
+                            "permalink": payload["permalink"], "channel_id": payload.get("channel_id"),
+                            "ts": payload.get("ts"), "thread_ts": payload.get("thread_ts")}), row[0]))
+                con.commit()
+                log(f"job {row[0]}: attached chat thread {payload['permalink']}")
+                if not force:
+                    return row[0]
     if not force and con.execute(
         "SELECT 1 FROM jobs WHERE lock=? AND status IN ('queued','running','sleeping','awaiting_approval')", (lock,)
     ).fetchone():
@@ -583,7 +624,9 @@ def build_prompt(cfg, j) -> str:
     tmpl = load_profile().get("workflow_prompts", {}).get(j["workflow"]) or wf["prompt"]
     return tmpl.format(target=j["target"], text=p.get("text", ""), permalink=p.get("permalink", ""),
                                from_name=p.get("from_name", ""), channel_id=p.get("channel_id", ""),
-                               ts=p.get("ts", ""), thread_ts=p.get("thread_ts") or p.get("ts", ""))
+                               ts=p.get("ts", ""), thread_ts=p.get("thread_ts") or p.get("ts", ""),
+                               review_channels=", ".join(f"{c.get('name', '')} ({c['id']})" for c in cfg.get("watch_channels", [])
+                                                         if c.get("purpose") in ("review-requests", "all")) or "the team's review channel")
 
 
 def run_claude(prompt, *, model, schema, allowed=None, permission_mode="bypassPermissions", name=None,
@@ -804,6 +847,7 @@ def watch() -> None:
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
                 next_scan = t + gap * 60
             due_reminders(con, prof)
+            flush_notify_backlog(prof)
             dispatch(con, prof, load_config())
         except Exception as e:  # noqa: BLE001
             log(f"loop error: {e!r} {getattr(e, 'filename', '') or ''}")
