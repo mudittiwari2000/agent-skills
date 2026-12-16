@@ -1,7 +1,7 @@
 import json,subprocess,os,sys
 G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os").path.dirname(__file__),"..","hooks","guard.py")
-def run(tool,inp,allow="",job="7"):
-    env={**os.environ,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
+def run(tool,inp,allow="",job="7",plays=""):
+    env={**os.environ,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
     if not job: env.pop("BINOD_JOB")
     r=subprocess.run([sys.executable,G],input=json.dumps({"tool_name":tool,"tool_input":inp}),capture_output=True,text=True,env=env)
     return "DENY" if "deny" in r.stdout else "allow"
@@ -33,6 +33,20 @@ cases=[
  ("slack send no discl", run("mcp__claude_ai_Slack__slack_send_message",{"message":"x"},"slack_send"),"DENY"),
  ("slack send discl", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"C0PLAT","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"allow"),
  ("slack send off-list", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0SOMEDM","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"DENY"),
+ ("canvas update w/ send", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0X"},"slack_send"),"DENY"),
+ ("canvas create w/ send", run("mcp__claude_ai_Slack__slack_create_canvas",{"title":"x"},"slack_send"),"DENY"),
+ ("reaction w/ send", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT"},"slack_send"),"allow"),
+ ("ci play approved", run("Bash",{"command":"glab ci trigger 555 -R acme/api"},"ci_play",plays="555"),"allow"),
+ ("ci play api approved", run("Bash",{"command":"glab api -X POST projects/9/jobs/555/play"},"ci_play,gitlab_write",plays="555"),"allow"),
+ ("ci play other job", run("Bash",{"command":"glab ci trigger 556"},"ci_play",plays="555"),"DENY"),
+ ("ci play no perm", run("Bash",{"command":"glab api -X POST projects/9/jobs/555/play"},"gitlab_write",plays="555"),"DENY"),
+ ("ci play unlisted w/ gitlab_write", run("Bash",{"command":"glab api -X POST projects/9/jobs/1/play"},"gitlab_write"),"DENY"),
+ ("ci retry", run("Bash",{"command":"glab ci retry 555"},"ci_play,gitlab_write",plays="555"),"DENY"),
+ ("pipeline cancel", run("Bash",{"command":"glab api -X POST projects/9/pipelines/3/cancel"},"ci_play,gitlab_write",plays="555"),"DENY"),
+ ("new pipeline", run("Bash",{"command":"glab api -X POST 'projects/9/pipeline?ref=main'"},"ci_play,gitlab_write",plays="555"),"DENY"),
+ ("ci run", run("Bash",{"command":"glab ci run -b main"},"ci_play,gitlab_write"),"DENY"),
+ ("pipelines list ok", run("Bash",{"command":"glab api 'projects/9/pipelines?ref=main'"}),"allow"),
+ ("ci status ok", run("Bash",{"command":"glab ci status -b main"}),"allow"),
  ("ask user", run("AskUserQuestion",{}),"DENY"),
  ("cron", run("CronCreate",{}),"DENY"),
  ("edit settings", run("Edit",{"file_path":"/tmp/x/.claude/settings.json"}),"DENY"),

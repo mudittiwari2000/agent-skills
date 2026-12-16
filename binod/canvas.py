@@ -18,7 +18,7 @@ import json
 import re
 import sys
 
-CATS = {"git_push", "gitlab_write", "jira_write", "slack_send", "slack_draft", "artifact_write"}
+CATS = {"git_push", "gitlab_write", "jira_write", "slack_send", "slack_draft", "artifact_write", "ci_play"}
 AUTONOMY = {"auto", "approve", "notify"}
 MODELS = {"opus", "sonnet", "haiku", "fable"}
 PURPOSES = {"review-requests", "questions", "all"}
@@ -55,7 +55,7 @@ def render(cfg: dict) -> str:
     parts = [
         "::: {.callout}\nEdit the tables and lists below; Binod reads this canvas at every scan (5 min in work hours). "
         "Keep the headings and column order. Bad lines are reported in the agent desk and the last good settings stay "
-        "in force. Pause, mode and approvals are commands in the channel: `pause`, `resume`, `mode live`, `approve 12`, `status`.\n:::",
+        "in force. Pause, mode and approvals are commands in the channel: `pause`, `resume`, `mode live`, `approve 12`, `play 12`, `status`.\n:::",
         "# Schedule and limits",
         "\n".join(f"- {k}: {v}" for k, v in [
             ("Time zone", wh.get("tz", "UTC")), ("Work days", days), ("Work starts", wh.get("start", "09:00")),
@@ -87,7 +87,7 @@ def render(cfg: dict) -> str:
                    f"- Authors ignored: {', '.join(g.get('authors_deny', [])) or 'none'}"]),
         "# Workflows",
         "Autonomy: auto (runs and acts), approve (prepares, waits for `approve N`), notify (only tells you). "
-        "Permissions: git_push, gitlab_write, jira_write, slack_send, slack_draft, artifact_write. Merging, approving, "
+        "Permissions: git_push, gitlab_write, jira_write, slack_send, slack_draft, artifact_write, ci_play (play an approved manual job). Merging, approving, "
         "tags, prod and editing Binod are never allowed; unreviewed posts carry the 🤖 Agent Binod line.",
         _table(["Workflow", "Enabled", "Autonomy", "Model", "Timeout min", "Allowed", "On approval"],
                [[n, "yes" if w.get("enabled", True) else "no", w.get("autonomy", "notify"), w.get("model", "opus"),

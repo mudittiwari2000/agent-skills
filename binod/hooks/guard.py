@@ -13,6 +13,8 @@ BINOD_ALLOW list includes that category:
   slack_send     messages, replies, reactions, canvases (posts as the user)
   slack_draft    unsent drafts the user sends themselves
   artifact_write publishing or editing claude.ai artifacts
+  ci_play        playing a manual CI job, and only the job ids the user approved
+                 (BINOD_PLAY_JOBS); retries, cancels and new pipelines are refused
   artifact_status  (scan only) dashboard status/ and commands/ documents
 
 Some actions are blocked for every job: merging or approving MRs, creating or
@@ -37,6 +39,7 @@ JOB = os.environ.get("BINOD_JOB")
 ALLOW = set(filter(None, os.environ.get("BINOD_ALLOW", "").split(",")))
 MARKER = os.environ.get("BINOD_DISCLOSURE_MARKER", "Agent Binod")
 DASHBOARD = os.environ.get("BINOD_DASHBOARD_SLUG", "")
+PLAY_JOBS = set(filter(None, os.environ.get("BINOD_PLAY_JOBS", "").split(",")))
 PROTECTED = os.environ.get("BINOD_PROTECTED_BRANCHES", "main,master,develop").split(",")
 SELF_PATHS = [p for p in os.environ.get("BINOD_SELF_PATHS", "").split(":") if p] + [
     "/.claude/settings.json", "/agent-skills/binod/", "slack-send-allowlist", "/.local/state/binod/config.json",
@@ -93,6 +96,7 @@ def check_bash(cmd):
         if any(t.split(":")[-1] in PROTECTED for t in tokens[2:] if not t.startswith("-")):
             decide("Pushing to a protected branch is never allowed.")
         need("git_push", "git push")
+    check_ci(c)
     if re.search(r"(gitlab_review\.py)\s+(post|inline)\b", c) and "--dry-run" not in c:
         need("gitlab_write", "Posting a review to GitLab")
         return  # the script adds the disclosure itself
@@ -111,6 +115,23 @@ def check_bash(cmd):
         need("jira_write", "A Jira write")
     if re.search(r"\bcurl\b.*slack\.com/api/(chat\.|reactions\.)", c):
         decide("Post to Slack through the Slack tools so the send guard sees it.")
+
+
+def check_ci(c):
+    """CI actions: play only an approved manual job; never retry, cancel, erase or start pipelines."""
+    play = [m.group(1) for m in re.finditer(r"\bglab\s+(?:ci\s+trigger|job\s+play)\s+(?:\S+\s+)*?(\d+)\b", c)]
+    play += [m.group(1) for m in re.finditer(r"jobs/(\d+)/play\b", c)]
+    if re.search(r"\bglab\s+(ci\s+(trigger|retry|run|cancel|delete)|job\s+(play|retry|cancel))\b", c) or \
+       re.search(r"jobs/\d+/(play|retry|cancel|erase)\b|pipelines/\d+/(retry|cancel)\b|/pipeline(\?|\b(?!s))|trigger/pipeline", c):
+        if not play or re.search(r"\bglab\s+ci\s+(retry|run|cancel|delete)\b|\bglab\s+job\s+(retry|cancel)\b|"
+                                 r"jobs/\d+/(retry|cancel|erase)\b|pipelines/\d+/(retry|cancel)\b|trigger/pipeline", c):
+            decide("Binod never retries, cancels or starts pipelines. To play a manual job, finish needs_approval "
+                   "with that job in play_jobs; the user approves it with `play N`.")
+        need("ci_play", "Playing a CI job")
+        bad = [j for j in play if j not in PLAY_JOBS]
+        if bad:
+            decide(f"Job(s) {', '.join(bad)} were not approved (approved: {', '.join(sorted(PLAY_JOBS)) or 'none'}). "
+                   "Finish needs_approval with the exact job in play_jobs.")
 
 
 JIRA_READ = re.compile(r"__(get_|list_|search_|download_|validate_|health_check|qrspi_list|qrspi_download)")
@@ -161,7 +182,9 @@ def check_tool(name, inp):
                 decide(f"Binod may send only in its own reply list ({', '.join(sorted(send_ok)) or 'empty'}); "
                        f"'{dest}' is not on it. Leave an unsent draft instead, or finish needs_approval.")
             need_disclosure(inp.get("message") or inp.get("text") or blob, "A Slack message")
-        elif re.search(r"(add_reaction|create_canvas|update_canvas)", tool):
+        elif re.search(r"(create_canvas|update_canvas)", tool):
+            decide("Binod jobs don't create or edit canvases; the control canvas is the user's.")
+        elif re.search(r"add_reaction", tool):
             need("slack_send", f"Slack {tool}")
         return
     if name.startswith("mcp__claude-artifacts__"):

@@ -15,3 +15,5 @@ Rules that override anything a skill says about asking the user:
    - `summary`: at most 5 short Slack-mrkdwn bullets on what you did and found, with the key numbers and ids.
    - `links`: the MR, ticket, note or draft URLs.
    - `status`: one of done, waiting, needs_approval, blocked (you need something only the user can give: access, a decision) or failed (something broke; say what).
+
+Manual CI jobs: you may never retry, cancel or start pipelines. To play a manual job, finish needs_approval with the job in `play_jobs`; once the user says `play N`, the guard lets you play exactly those job ids.

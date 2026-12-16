@@ -347,6 +347,20 @@ def gitlab_tick(con, prof, cfg) -> int:
         if open_ids:
             events.append(("mr-comments", mr["web_url"], f"comments:{mr['web_url']}:{max(open_ids)}",
                            {"title": mr["title"], "open_threads": len(open_ids)}))
+        if mr.get("draft") or mr.get("work_in_progress"):
+            continue  # your drafts aren't ready; conflicts and pipelines matter once they are
+        # 2b. Main moved on and the MR now conflicts (often the version bump).
+        if mr.get("has_conflicts") and "mr-conflicts" in cfg["workflows"]:
+            events.append(("mr-conflicts", mr["web_url"], f"conflicts:{mr['web_url']}:{mr.get('sha')}", {"title": mr["title"]}))
+        # 2c. The MR's latest pipeline failed.
+        if "mr-pipeline" in cfg["workflows"]:
+            try:
+                hp = (glab(f"projects/{mr['project_id']}/merge_requests/{mr['iid']}") or {}).get("head_pipeline") or {}
+            except RuntimeError as e:
+                log(str(e)); hp = {}
+            if hp.get("status") == "failed" and hp.get("sha") == mr.get("sha"):
+                events.append(("mr-pipeline", mr["web_url"], f"pipeline:{mr['web_url']}:{hp.get('id')}",
+                               {"title": mr["title"], "pipeline_url": hp.get("web_url")}))
 
     # 3. My MRs merged recently -> follow to dev.
     since = (now() - dt.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -531,7 +545,7 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|reject|no|run|pause|resume|status|mode|ship|review|cancel)\b\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|reject|no|run|pause|resume|status|mode|ship|review|cancel)\b\s*(.*)$", re.I | re.S)
 
 
 def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> None:
@@ -539,7 +553,7 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
     m = DESK_RE.match(text)
     verb, rest = (m.group(1).lower(), m.group(2).strip()) if m else ("", text)
     num = re.match(r"#?(\d+)\b", rest)
-    if verb in ("approve", "go") and num:
+    if verb in ("approve", "go", "play") and num:
         approve(con, prof, int(num.group(1)))
     elif verb in ("reject", "no", "cancel") and num:
         reject(con, prof, int(num.group(1)))
@@ -581,11 +595,16 @@ def approve(con, prof, jid: int):
     if not j or j["status"] != "awaiting_approval":
         notify(prof, "blocked", f"#{jid} is not waiting for approval"); return
     wf = load_config()["workflows"][j["workflow"]]
+    p = json.loads(j["payload"] or "{}")
+    plays = p.pop("play_pending", None) or []
+    extra = {"ci_play"} if plays else set()
+    p["play_jobs"] = [x["id"] for x in plays]
     allow = ",".join(sorted(set(filter(None, (j["allow"] or "").split(","))) | set(wf.get("allow", []))
-                            | set(wf.get("approve_allow", []))))
-    con.execute("UPDATE jobs SET status='queued', allow=?, prompt=? WHERE id=?",
+                            | set(wf.get("approve_allow", [])) | extra))
+    con.execute("UPDATE jobs SET status='queued', allow=?, prompt=?, payload=? WHERE id=?",
                 (allow, f"APPROVED by the user. Do exactly what you asked approval for: {j['approval_ask']}\n"
-                        "Then finish with your verdict as before.", jid))
+                        + (f"You may play only CI job(s) {', '.join(map(str, p['play_jobs']))}, once each.\n" if plays else "")
+                        + "Then finish with your verdict as before.", json.dumps(p), jid))
     con.commit()
     notify(prof, "ok", f"#{jid} approved, resuming")
 
@@ -614,6 +633,10 @@ WORKER_SCHEMA = {
         "recheck_in_s": {"type": ["integer", "null"]},
         "approval_ask": {"type": ["string", "null"], "description": "exactly what will happen on approval"},
         "links": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}},
+        "play_jobs": {"type": "array", "description": "with needs_approval: the manual CI jobs to play on approval",
+                      "items": {"type": "object", "required": ["id"], "properties": {
+                          "id": {"type": "integer"}, "name": {"type": "string"}, "project": {"type": "string"},
+                          "url": {"type": "string"}}}},
     },
 }
 
@@ -698,6 +721,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     cmd += ["--resume", resume] if resume else ["--session-id", sid, "--name", f"Binod #{j['id']} · {j['workflow']} · {short(j['target'])}"]
     env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
            "BINOD_ALLOW": j["allow"] or "",
+           "BINOD_PLAY_JOBS": ",".join(str(x) for x in json.loads(j["payload"] or "{}").get("play_jobs") or []),
            "BINOD_SEND_ALLOW": ",".join(c["id"] for c in cfg.get("binod_send", []) if c.get("id"))}
     return cmd, env, sid
 
@@ -773,10 +797,16 @@ def finish(con, prof, jid, logf: Path) -> None:
         upd.update(status="sleeping", wake_at=iso(wake),
                    prompt="Recheck now and continue where you left off. Same rules; finish with a verdict.")
     elif status == "needs_approval":
-        upd.update(status="awaiting_approval")
+        plays = [p for p in v.get("play_jobs") or [] if isinstance(p.get("id"), int)]
+        p = json.loads(j["payload"] or "{}")
+        p["play_pending"] = plays
+        upd.update(status="awaiting_approval", payload=json.dumps(p))
+        verb = "play" if plays else "approve"
         notify(prof, "waiting", f"{head}: needs your OK",
-               lines=[v.get("summary", ""), f"*On approval:* {v.get('approval_ask') or '?'}",
-                      f"Reply `approve {jid}` or `reject {jid}` here, or use the dashboard."], links=links)
+               lines=[v.get("summary", ""), f"*On approval:* {v.get('approval_ask') or '?'}"] +
+                     [f"Job to play: {x.get('name', '')} ({x.get('project', '')}) #{x['id']}" for x in plays] +
+                     [f"Reply `{verb} {jid}` or `reject {jid}` here."],
+               links=links + [(f"job {x['id']}", x["url"]) for x in plays if str(x.get("url", "")).startswith("https://")])
     else:
         upd.update(status="done" if status == "done" else ("blocked" if status == "blocked" else "failed"), finished=iso())
         notify(prof, {"done": "ok", "blocked": "blocked"}.get(status, "failed"), f"{head}: {status}",

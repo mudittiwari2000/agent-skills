@@ -54,18 +54,18 @@
     },
     "mr-comments": {
       "enabled": true,
-      "autonomy": "approve",
+      "autonomy": "auto",
       "model": "opus",
       "timeout_min": 90,
       "allow": [
-        "slack_draft"
-      ],
-      "approve_allow": [
+        "slack_draft",
         "git_push",
         "gitlab_write",
+        "jira_write",
         "slack_send"
       ],
-      "prompt": "/mr-comment-resolution {target}\n\nPrepare everything: analyse every open thread, commit the fixes locally in the MR's worktree, and draft each reply. Do not push or post yet: finish with needs_approval and an approval_ask that lists the commits and the replies you will post."
+      "approve_allow": [],
+      "prompt": "/mr-comment-resolution {target}\n\nResolve every open thread end to end: commit the fixes in the MR's worktree, push them (feature branch; --force-with-lease only if you rebased), post each reply on the MR with the disclosure line, and raise Jira tickets for what belongs elsewhere. Then reply in the MR's review-request thread in {review_channels} (find it by the MR's URL or !IID), tagging the reviewers who commented, with what was fixed and what was answered, and the disclosure line. If a thread needs a product decision or a disagreement you can't settle from the code, post everything else and finish needs_approval with that question."
     },
     "monitor-dev-ci": {
       "enabled": true,
@@ -85,9 +85,13 @@
       "timeout_min": 60,
       "allow": [
         "slack_draft",
-        "jira_write"
+        "jira_write",
+        "slack_send"
       ],
-      "prompt": "/monitor-stage-ci {target}\n\nYou are headless: do not schedule watches. Check once; if a deploy is still running or waits on a manual job, say which in the summary and finish with status waiting and recheck_in_s (240 by default)."
+      "prompt": "/monitor-stage-ci {target}\n\nYou are headless: do not schedule watches. Check once; if a deploy is still running, finish with status waiting and recheck_in_s (240 by default). If the next step is a manual job (a stage gate; never a prod job), finish needs_approval with that job in play_jobs (id, name, project, url) and approval_ask \"Play <job> in <project>\". After approval, play exactly that job (glab ci trigger <id> -R <project>, or POST projects/:id/jobs/:id/play) and continue monitoring. When stage is verified and QA has run, post the testing request yourself, with the disclosure line, if its channel is one Binod may reply in; otherwise leave the skill's unsent draft.",
+      "approve_allow": [
+        "ci_play"
+      ]
     },
     "ship-it": {
       "enabled": true,
@@ -98,9 +102,10 @@
         "git_push",
         "gitlab_write",
         "jira_write",
+        "slack_send",
         "slack_draft"
       ],
-      "prompt": "Use your delivery workflow skill (ship-it or equivalent) on {target}.\n\nThe user asked for this from the agent desk: \"{text}\". Run it to a draft MR with QA evidence. Where the workflow would ask the user a question, stop and finish with needs_approval, putting the question in approval_ask."
+      "prompt": "Use your delivery workflow skill (ship-it or equivalent) on {target}.\n\nThe user asked for this from the agent desk: \"{text}\". Run it to an open MR with QA evidence. Then run the review-request step (mr-review-request). Post the request yourself, with the disclosure line, if its channel is one Binod may reply in; otherwise leave the skill's unsent draft. After posting, do the skill's after-send steps (GitLab reviewers = the people tagged, reasons note, mark ready). Where the workflow would ask the user a question, stop and finish with needs_approval, putting the question in approval_ask."
     },
     "slack-ask": {
       "enabled": true,
@@ -136,6 +141,32 @@
       "timeout_min": 30,
       "allow": [],
       "prompt": "Weekly Agent Binod review. Read the work log (BINOD_STATE/worklog.jsonl, last 7 days) and the job history (sqlite BINOD_STATE/binod.db, table jobs). Report: what the user did by hand that Binod could have done, which jobs failed or needed rework and why, cost per workflow, and the top 3 concrete automation or rule changes to make next. Finish done with that as the summary."
+    },
+    "mr-conflicts": {
+      "enabled": true,
+      "autonomy": "approve",
+      "model": "opus",
+      "timeout_min": 60,
+      "allow": [
+        "slack_draft"
+      ],
+      "approve_allow": [
+        "git_push"
+      ],
+      "prompt": "{target} (your MR) now conflicts with its target branch.\n\nIn the MR's worktree, merge the target branch in (don't rebase a branch others have reviewed). Resolve the conflicts. For version-bump conflicts follow the repo's rules: take the next free version after the target branch's and anything other open MRs already claim, and update every file that carries it (lockfiles included). Run the checks the repo's CI runs for the changed apps. Commit locally, don't push, then finish needs_approval with an approval_ask naming the merge commit, the new version and the check results. After approval, push."
+    },
+    "mr-pipeline": {
+      "enabled": true,
+      "autonomy": "approve",
+      "model": "sonnet",
+      "timeout_min": 60,
+      "allow": [
+        "slack_draft"
+      ],
+      "approve_allow": [
+        "git_push"
+      ],
+      "prompt": "The latest pipeline on your MR {target} failed.\n\nRead the failed jobs' logs (glab ci view / glab api jobs/:id/trace). Classify each failure: code (this MR broke it), flaky or infra (passes on retry or fails on the target branch too), or config. Never retry, cancel or start pipelines; the user does that. For a code failure, fix it in the MR's worktree, run the same check locally, commit without pushing, then finish needs_approval with the fix in approval_ask; after approval, push. For flaky or infra, finish done with the evidence and say the user should retry the job."
     }
   },
   "binod_send": []
