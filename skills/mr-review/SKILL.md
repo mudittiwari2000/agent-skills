@@ -335,6 +335,13 @@ report:
   report; do not write a second review.
 - Put `file:line` references to other places as text, not as a second anchor.
 
+**Verdict and CI:** a plain "Approve" verdict needs the MR's head pipeline
+on `HEAD_SHA` to be `success` (allow-failure jobs aside), read fresh just
+before posting. If that pipeline failed, was canceled or is still running,
+the verdict is "Approve once CI is green" at best, and nothing that tells
+the user the MR is ready to approve (an alert, a pointer, a summary line)
+goes out. A caveat attached to a "ready" message does not count.
+
 Then post them, and the report as a summary note (verdict, verification run,
 Codex table, open questions; the findings can shrink to one line each with a
 link to their discussion):
@@ -436,6 +443,10 @@ Revision 1 Dec 2026: the reply can be sent rather than drafted. A user
 found drafting a short pointer to the author an unneeded extra step and asked
 for review replies to go out directly; drafting stays the default for anyone
 who hasn't said so.
+Revision 16 Dec 2026: an Approve verdict now needs a green head pipeline.
+A run sent a "ready to approve" alert with a caveat that
+`test_app_portfolio` had failed, and the user said an MR whose pipeline isn't
+green should not be called OK to approve.
 
 ### 7. Post to JIRA — only when explicitly asked
 
