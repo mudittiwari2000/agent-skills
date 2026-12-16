@@ -109,6 +109,10 @@ def check_bash(cmd):
             (re.search(r"\s(-f|-F|--field|--raw-field|--input)\s", c) and not re.search(r"(-X|--method)\s*['\"]?GET", c, re.I))))
     if glab_write:
         need("gitlab_write", "A GitLab write")
+        resolve_only = (re.search(r"(-X|--method)\s*['\"]?PUT", c, re.I) and re.search(r"discussions/[0-9a-f]+(\?resolved=(true|false))?\b", c)
+                        and re.search(r"resolved=(true|false)", c) and not re.search(r"\bbody\b|--input|=@", c))
+        if resolve_only:
+            return  # resolving or reopening a thread posts no text, so no disclosure is needed
         if re.search(r"(notes|discussions)\b|mr\s+note|mr\s+comment", c):
             need_disclosure(c + "\n" + referenced_files(c), "A GitLab comment")
     if re.search(r"\bcurl\b.*atlassian\.net.*(-X\s*(POST|PUT|DELETE)|--data|-d\s)", c, re.I):

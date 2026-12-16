@@ -14,8 +14,8 @@ Always: search keywords ["<@{owner_id}>"] with filters "after:{oldest_date}" acr
 
 ## 4. Watched channels
 For each entry in {watch}: `slack_read_channel` with oldest {oldest}. Emit an item when:
-- purpose is "review-requests" and the message (or a reply in its thread) asks for an MR review and contains a merge-request URL. Use kind "review_request", with `mr_url` set to the merge-request URL with no fragment.
-- purpose is "questions" or "all" and the message asks the owner or the whole channel something the owner is likely to answer. Use kind "mention".
+- purpose is "review-requests" or "all" and the message (or a reply in its thread) asks for an MR review and contains a merge-request URL. Use kind "review_request", with `mr_url` set to the merge-request URL with no fragment.
+- purpose is "questions" or "all", the message is not a review request, and it asks the owner or the whole channel something the owner is likely to answer. Use kind "mention".
 Skip messages written by the owner.
 
 ## 5. Jira ({include_jira})

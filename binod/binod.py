@@ -527,15 +527,26 @@ def sync_slack_allowlist(prof, lists: dict) -> None:
     log("slack allowlist synced from dashboard")
 
 
+MR_URL_RE = re.compile(r"https://[^\s|>]+/-/merge_requests/\d+")
+
+
 def handle_item(con, prof, cfg, it: dict) -> None:
     kind = it["kind"]
+    review_chans = {c["id"] for c in cfg.get("watch_channels", []) if c.get("purpose") in ("review-requests", "all")}
+    if kind in ("mention", "review_request") and it.get("channel_id") in review_chans and not it.get("mr_url"):
+        m = MR_URL_RE.search(it.get("text") or "")
+        if m and re.search(r"\breview", it.get("text") or "", re.I):
+            it = {**it, "kind": "review_request", "mr_url": m.group(0)}  # the scan filed a review ask as a mention
+            kind = "review_request"
     payload = {k: it.get(k) for k in ("channel_id", "ts", "thread_ts", "from_id", "from_name", "text", "permalink")}
     if kind == "desk_command":
         if it.get("from_id") != prof["slack_user_id"]:
             return
         handle_command(con, prof, cfg, it.get("text", ""), payload, source="desk")
     elif kind == "review_request" and it.get("mr_url"):
-        enqueue(con, prof, cfg, "mr-review", it["mr_url"].rstrip("/"), key=f"review-slack:{it['mr_url']}",
+        if not payload.get("thread_ts"):
+            payload["thread_ts"] = payload.get("ts")
+        enqueue(con, prof, cfg, "mr-review", it["mr_url"].split("#")[0].rstrip("/"), key=f"review-slack:{it['mr_url']}",
                 source="slack", payload=payload)
     elif kind in ("dm", "mention", "jira_mention"):
         watched = {c["id"] for c in cfg.get("watch_channels", []) if c.get("purpose") in ("questions", "all")}
@@ -650,7 +661,9 @@ def build_prompt(cfg, j) -> str:
     wf = cfg["workflows"][j["workflow"]]
     p = json.loads(j["payload"] or "{}")
     tmpl = load_profile().get("workflow_prompts", {}).get(j["workflow"]) or wf["prompt"]
-    return tmpl.format(target=j["target"], text=p.get("text", ""), permalink=p.get("permalink", ""),
+    thread = p.get("permalink") or (f"Slack channel {p['channel_id']}, thread ts {p.get('thread_ts') or p.get('ts')}"
+                                    if p.get("channel_id") and p.get("ts") else "")
+    return tmpl.format(target=j["target"], text=p.get("text", ""), permalink=thread,
                                from_name=p.get("from_name", ""), channel_id=p.get("channel_id", ""),
                                ts=p.get("ts", ""), thread_ts=p.get("thread_ts") or p.get("ts", ""),
                                review_channels=", ".join(f"{c.get('name', '')} ({c['id']})" for c in cfg.get("watch_channels", [])
@@ -731,6 +744,8 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     return cmd, env, sid
 
 
+BRANCH_WRITERS = {"mr-comments", "mr-conflicts", "mr-pipeline"}
+
 RUNNING: dict[int, tuple[subprocess.Popen, float, Path]] = {}
 
 
@@ -756,11 +771,14 @@ def dispatch(con, prof, cfg) -> None:
     free = cfg.get("max_workers", 3) - len(RUNNING)
     if free <= 0:
         return
-    busy = {r["lock"] for r in con.execute("SELECT lock FROM jobs WHERE status='running'")}
+    running = con.execute("SELECT lock, workflow, target FROM jobs WHERE status='running'").fetchall()
+    busy = {r["lock"] for r in running}
+    # Jobs that change an MR's branch take turns on the same MR, whatever the workflow.
+    branch_busy = {r["target"] for r in running if r["workflow"] in BRANCH_WRITERS}
     for j in con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id").fetchall():
         if free <= 0:
             break
-        if j["lock"] in busy:
+        if j["lock"] in busy or (j["workflow"] in BRANCH_WRITERS and j["target"] in branch_busy):
             continue
         wf = cfg["workflows"].get(j["workflow"], {})
         if wf.get("work_hours_only") and not in_work_hours(cfg):
@@ -775,6 +793,8 @@ def dispatch(con, prof, cfg) -> None:
                     (sid, iso(), proc.pid, j["id"]))
         con.commit()
         busy.add(j["lock"]); free -= 1
+        if j["workflow"] in BRANCH_WRITERS:
+            branch_busy.add(j["target"])
         log(f"job {j['id']} started pid {proc.pid}")
 
 
@@ -848,11 +868,39 @@ def due_reminders(con, prof) -> None:
         meta_set(con, "reminders", keep)
 
 
+class Adopted:
+    """A worker still running from before a watcher restart (workers outlive the watcher)."""
+    def __init__(self, pid: int):
+        self.pid = pid
+
+    def poll(self):
+        try:
+            with open(f"/proc/{self.pid}/cmdline", "rb") as f:
+                alive = b"claude" in f.read()
+        except OSError:
+            alive = False
+        return None if alive else 0
+
+    def kill(self):
+        try:
+            os.killpg(self.pid, 9)
+        except OSError:
+            pass
+
+
 def recover_orphans(con) -> None:
-    """Jobs left 'running' by a previous daemon go back to the queue (resumed in place)."""
-    for j in con.execute("SELECT id, session_id FROM jobs WHERE status='running'").fetchall():
-        con.execute("UPDATE jobs SET status='queued', prompt=? WHERE id=?",
-                    ("Binod restarted while you were working. Check what you already did, continue, and finish with a verdict.", j["id"]))
+    """Jobs left 'running' by a previous watcher: adopt the worker if it is still alive, so it is
+    never started twice; otherwise queue it to resume in place."""
+    for j in con.execute("SELECT id, pid, attempts FROM jobs WHERE status='running'").fetchall():
+        logf = LOGS / f"job-{j['id']}-{j['attempts']}.json"
+        if j["pid"] and Adopted(j["pid"]).poll() is None:
+            RUNNING[j["id"]] = (Adopted(j["pid"]), time.time(), logf)
+            log(f"job {j['id']} still running (pid {j['pid']}); adopted")
+        elif logf.exists() and '"structured_output"' in logf.read_text():
+            RUNNING[j["id"]] = (Adopted(-1), time.time(), logf)  # finished while we were down: read its verdict
+        else:
+            con.execute("UPDATE jobs SET status='queued', prompt=? WHERE id=?",
+                        ("Binod restarted while you were working. Check what you already did, continue, and finish with a verdict.", j["id"]))
     con.commit()
 
 
