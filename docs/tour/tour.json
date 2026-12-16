@@ -514,7 +514,7 @@
           },
           {
             "title": "Guard hook loaded only into worker sessions",
-            "why": "Blocks merges, approvals, tags, protected pushes, pipeline retries and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts. 53 tests.",
+            "why": "Blocks merges, approvals, tags, protected pushes, pipeline retries and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts; reactions are robot_face only. 56 tests.",
             "done": true
           },
           {
@@ -529,7 +529,7 @@
           },
           {
             "title": "Comment rounds, review requests and testing requests end to end",
-            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line.",
+            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line. Every message Binod replies to gets a :robot_face: reaction.",
             "done": true
           },
           {

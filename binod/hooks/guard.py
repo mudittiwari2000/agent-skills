@@ -189,7 +189,14 @@ def check_tool(name, inp):
         elif re.search(r"(create_canvas|update_canvas)", tool):
             decide("Binod jobs don't create or edit canvases; the control canvas is the user's.")
         elif re.search(r"add_reaction", tool):
+            # The only reaction Binod adds is the robot face on a message it replied to,
+            # so people can see an agent read and answered it (user, 16 Dec 2026).
             need("slack_send", f"Slack {tool}")
+            if str(inp.get("emoji", "")).strip(":") not in ("robot_face", "robot"):
+                decide("Binod reacts only with :robot_face:, on a message it replied to.")
+            send_ok = set(filter(None, os.environ.get("BINOD_SEND_ALLOW", "").split(",")))
+            if str(inp.get("channel_id") or "") not in send_ok:
+                decide("Binod reacts only in channels it may reply in.")
         return
     if name.startswith("mcp__claude-artifacts__"):
         tool = name.rsplit("__", 1)[1]
