@@ -311,11 +311,16 @@ def short(target: str) -> str:
 
 # ───────────────────────── GitLab sensor ─────────────────────────
 
-def glab(path: str):
-    r = subprocess.run(["glab", "api", path], capture_output=True, text=True, timeout=60)
-    if r.returncode:
-        raise RuntimeError(f"glab api {path}: {r.stderr.strip()[:300]}")
-    return json.loads(r.stdout or "null")
+def glab(path: str, tries: int = 3):
+    """GET through glab; network blips (DNS, TLS, dial timeouts) are retried a few times."""
+    for i in range(tries):
+        r = subprocess.run(["glab", "api", path], capture_output=True, text=True, timeout=60)
+        if not r.returncode:
+            return json.loads(r.stdout or "null")
+        if i < tries - 1 and re.search(r"timeout|dial tcp|TLS handshake|connection reset|no such host|50[234]", r.stderr, re.I):
+            time.sleep(5 * (i + 1))
+            continue
+        raise RuntimeError(f"glab api {path}: {' '.join(r.stderr.split())[:300]}")
 
 
 def gitlab_tick(con, prof, cfg) -> int:
