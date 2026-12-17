@@ -514,7 +514,7 @@
           },
           {
             "title": "Guard hook loaded only into worker sessions",
-            "why": "Blocks merges, approvals, tags, protected pushes, pipeline retries and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts; reactions are robot_face only. Unsent drafts are allowed everywhere; `approve N` grants that job a send to the conversation it named, in both guards, for one run. 64 tests.",
+            "why": "Blocks merges, approvals, tags, protected pushes, pipeline retries and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts; reactions are robot_face only. Unsent drafts are allowed everywhere; `approve N` grants that job a send to the conversation it named, in both guards, for one run. Expired logins (AWS SSO) come to the desk as a phone login link, and blocked jobs resume by themselves. 64 tests.",
             "done": true
           },
           {

@@ -18,8 +18,8 @@
   "slack_allowlist_path_cmd": null,
   "disclosure": {
     "marker": "Agent Binod",
-    "markdown": "🤖 *Auto-posted by Agent Binod, Alex's agent. Alex hasn't read this before it was posted and will follow up if needed.*",
-    "slack": "🤖 _[auto-reply from Agent Binod, Alex's agent. Alex will jump in if needed]_"
+    "markdown": "\ud83e\udd16 *Auto-posted by Agent Binod, Alex's agent. Alex hasn't read this before it was posted and will follow up if needed.*",
+    "slack": "\ud83e\udd16 _[auto-reply from Agent Binod, Alex's agent. Alex will jump in if needed]_"
   },
   "scan_tools": [
     "ToolSearch",
@@ -33,5 +33,25 @@
   ],
   "workflow_prompts": {
     "ship-it": "/your-plugin:ship-it {target}\n\nThe user asked for this from the agent desk: \"{text}\". ..."
+  },
+  "logins": {
+    "aws": {
+      "check_cmd": [
+        "aws",
+        "sts",
+        "get-caller-identity",
+        "--profile",
+        "my-profile"
+      ],
+      "login_cmd": [
+        "aws",
+        "sso",
+        "login",
+        "--sso-session",
+        "my-sso",
+        "--no-browser",
+        "--use-device-code"
+      ]
+    }
   }
 }

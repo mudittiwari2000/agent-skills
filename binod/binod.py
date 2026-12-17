@@ -697,7 +697,7 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
 JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
@@ -736,6 +736,10 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
                          ". Continue where you left off. Same rules; finish with a verdict.", jid)).rowcount
         con.commit()
         notify(prof, "ok" if n else "blocked", f"#{jid} resumed" if n else f"#{jid} isn't blocked or failed")
+    elif verb == "login":
+        names = [rest.split()[0]] if rest else list(prof.get("logins") or {})
+        for n in names:
+            start_login(con, prof, n)
     elif verb == "pause":
         set_cfg(prof, paused=True); notify(prof, "ok", "Paused. Running jobs finish; nothing new starts.")
     elif verb == "resume":
@@ -833,6 +837,8 @@ WORKER_SCHEMA = {
                                   "op": {"enum": ["add", "remove"]},
                                   "list": {"enum": ["reply_in", "always", "drafts", "people_allow", "people_deny"]},
                                   "id": {"type": "string"}, "name": {"type": "string"}, "reason": {"type": "string"}}}},
+        "needs_login": {"type": "array", "items": {"type": "string"},
+                        "description": "with blocked: the expired logins that stopped you, by name (e.g. aws); Binod gets the owner logged in and resumes you"},
         "play_jobs": {"type": "array", "description": "with needs_approval: the manual CI jobs to play on approval",
                       "items": {"type": "object", "required": ["id"], "properties": {
                           "id": {"type": "integer"}, "name": {"type": "string"}, "project": {"type": "string"},
@@ -1047,14 +1053,97 @@ def finish(con, prof, jid, logf: Path) -> None:
                links=links + [(f"job {x['id']}", x["url"]) for x in plays if str(x.get("url", "")).startswith("https://")])
     else:
         upd.update(status="done" if status == "done" else ("blocked" if status == "blocked" else "failed"), finished=iso())
+        logins = [n for n in v.get("needs_login") or [] if n in (prof.get("logins") or {})] if status == "blocked" else []
+        if logins:
+            p = json.loads(j["payload"] or "{}")
+            p["needs_login"] = logins
+            upd["payload"] = json.dumps(p)
         notify(prof, {"done": "ok", "blocked": "blocked"}.get(status, "failed"), f"{head}: {status}",
-               lines=[v.get("summary", "")], links=links)
+               lines=[v.get("summary", "")] + ([f"Waiting on your {', '.join(logins)} login: a login link follows; "
+                                                 f"the job resumes by itself once you've logged in."] if logins else []),
+               links=links)
+        for n in logins:
+            start_login(con, prof, n)
     if upd["status"] != "sleeping":
         job_grants(prof, jid)  # an approval's send grant lasts one run
     sets = ", ".join(f"{k}=?" for k in upd)
     con.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*upd.values(), jid))
     con.commit()
     log(f"job {jid} -> {upd['status']} (${cost:.2f})")
+
+
+# ───────────────────────── logins ─────────────────────────
+# A headless worker can't do an interactive login (AWS SSO, ...). Binod runs the profile's device-code
+# login itself, posts the link to the desk so the owner can approve it from the phone, and resumes the
+# jobs that were blocked on it once the check passes. profile.logins = {name: {check_cmd, login_cmd}}.
+LOGINS: dict = {}  # name -> (Popen, started, logfile, posted)
+
+
+def login_ok(prof, name: str) -> bool:
+    spec = (prof.get("logins") or {}).get(name) or {}
+    try:
+        return subprocess.run(spec["check_cmd"], capture_output=True, timeout=60).returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def start_login(con, prof, name: str) -> None:
+    spec = (prof.get("logins") or {}).get(name)
+    if not spec:
+        notify(prof, "blocked", f"No login called '{name}' in the profile"); return
+    if name in LOGINS and LOGINS[name][0].poll() is None:
+        return  # already waiting for the owner
+    if login_ok(prof, name):
+        resume_after_login(con, prof, name); return
+    logf = LOGS / f"login-{name}.log"
+    fh = open(logf, "w")
+    proc = subprocess.Popen(spec["login_cmd"], stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    LOGINS[name] = (proc, time.time(), logf, False)
+    log(f"login {name} started pid {proc.pid}")
+
+
+def login_tick(con, prof) -> None:
+    for name, (proc, started, logf, posted) in list(LOGINS.items()):
+        out = logf.read_text() if logf.exists() else ""
+        if not posted:
+            urls = re.findall(r"https://\S+", out)
+            code = re.search(r"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b", out)
+            if urls:
+                notify(prof, "waiting", f"Log in to {name} so Binod can carry on",
+                       lines=[f"Open the link on your phone and approve it" + (f" (code `{code.group(1)}`)." if code else "."),
+                              "Blocked jobs resume by themselves once you're in. The link expires in about 10 minutes; "
+                              f"say `login {name}` for a new one."],
+                       links=[(f"Log in to {name}", urls[-1])])
+                LOGINS[name] = (proc, started, logf, True)
+        if proc.poll() is None:
+            if time.time() - started > 15 * 60:
+                proc.terminate(); log(f"login {name} timed out")
+                notify(prof, "blocked", f"The {name} login link expired", lines=[f"Say `login {name}` for a new one."])
+                LOGINS.pop(name)
+            continue
+        LOGINS.pop(name)
+        if login_ok(prof, name):
+            log(f"login {name} ok")
+            resume_after_login(con, prof, name)
+        else:
+            log(f"login {name} failed: {out[-300:]!r}")
+            notify(prof, "failed", f"The {name} login didn't finish", lines=[out.strip()[-300:], f"Say `login {name}` to retry."])
+
+
+def resume_after_login(con, prof, name: str) -> None:
+    rows = con.execute("SELECT id, payload FROM jobs WHERE status='blocked' AND session_id IS NOT NULL").fetchall()
+    ids = []
+    for r in rows:
+        p = json.loads(r["payload"] or "{}")
+        if name in (p.get("needs_login") or []):
+            p["needs_login"] = [n for n in p["needs_login"] if n != name]
+            con.execute("UPDATE jobs SET status='queued', finished=NULL, payload=?, prompt=? WHERE id=?",
+                        (json.dumps(p), f"The owner has logged in to {name} again. Continue the whole workflow from where "
+                                        "you stopped. Same rules; finish with a verdict.", r["id"]))
+            ids.append(r["id"])
+    con.commit()
+    notify(prof, "ok", f"{name} login is valid" + (f": resuming {', '.join(f'#{i}' for i in ids)}" if ids else ""))
 
 
 # ───────────────────────── health ─────────────────────────
@@ -1129,6 +1218,10 @@ def watch() -> None:
         sys.exit("binod: another watcher is running")
     recover_orphans(con)
     log("watcher started")
+    pending = {n for r in con.execute("SELECT payload FROM jobs WHERE status='blocked'")
+               for n in json.loads(r["payload"] or "{}").get("needs_login") or []}
+    for n in sorted(pending & set(prof.get("logins") or {})):
+        start_login(con, prof, n)
     notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
     next_gl = next_scan = next_auth = 0.0
     while True:
@@ -1145,6 +1238,7 @@ def watch() -> None:
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
                 next_scan = t + gap * 60
             due_reminders(con, prof)
+            login_tick(con, prof)
             flush_notify_backlog(prof)
             dispatch(con, prof, load_config())
         except Exception as e:  # noqa: BLE001

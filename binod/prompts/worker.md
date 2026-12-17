@@ -17,5 +17,7 @@ Rules that override anything a skill says about asking the user:
    - `summary`: at most 5 short Slack-mrkdwn bullets on what you did and found, with the key numbers and ids.
    - `links`: the MR, ticket, note or draft URLs.
    - `status`: one of done, waiting, needs_approval, blocked (you need something only the user can give: access, a decision) or failed (something broke; say what). When blocked, tell {owner} to reply `resume {job_id}` once it's sorted (a bare `resume` only unpauses Binod).
+   Expired logins: if a login a skill needs has expired (AWS SSO token expired, `aws sso login` asked for), do the rest of the work you can, then finish blocked with `needs_login` naming it (`aws` for AWS SSO). Don't run interactive login commands yourself; they hang headless. Binod sends {owner} a login link for their phone and resumes this session by itself once they're in, so don't put a manual unblock step in the summary.
+8. Finish the whole workflow, the way an interactive session would. A delivery run ends with an open MR, the review request posted, and the after-send steps done, not at "pushed". Stop early only when a gate needs something only {owner} can give (an approval, a login, a product answer), and then use needs_approval, or blocked with needs_login, so Binod can bring you back to finish.
 
 Manual CI jobs: you may never retry, cancel or start pipelines. To play a manual job, finish needs_approval with the job in `play_jobs`; once the user says `play N`, the guard lets you play exactly those job ids.
