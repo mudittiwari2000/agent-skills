@@ -404,7 +404,7 @@ SCAN_SCHEMA = {
     "properties": {
         "canvas_markdown": {"type": ["string", "null"]},
         "items": {"type": "array", "items": {"type": "object", "required": ["kind", "channel_id", "ts"], "properties": {
-            "kind": {"enum": ["desk_command", "dm", "mention", "review_request", "jira_mention"]},
+            "kind": {"enum": ["desk_command", "dm", "mention", "review_request", "help_request", "jira_mention"]},
             "channel_id": {"type": "string"}, "ts": {"type": "string"}, "thread_ts": {"type": ["string", "null"]},
             "from_id": {"type": ["string", "null"]}, "from_name": {"type": ["string", "null"]},
             "text": {"type": "string"}, "permalink": {"type": ["string", "null"]},
@@ -606,12 +606,17 @@ def canvas_hold_blocks(con, prof, cfg, new: dict) -> bool:
     return True
 
 
+AGENT_POST_RE = re.compile(r"auto-reply from Agent|^\s*:(robot_face|agent-[a-z0-9_-]+):", re.I)
+HELP_MAX_PER_THREAD = 6  # channel-help jobs per thread per day
+
+
 MR_URL_RE = re.compile(r"https://[^\s|>]+/-/merge_requests/\d+")
 
 
 def handle_item(con, prof, cfg, it: dict) -> None:
     kind = it["kind"]
     review_chans = {c["id"] for c in cfg.get("watch_channels", []) if c.get("purpose") in ("review-requests", "all")}
+    help_chans = {c["id"] for c in cfg.get("watch_channels", []) if c.get("purpose") == "all"}
     if kind in ("mention", "review_request") and it.get("channel_id") in review_chans and not it.get("mr_url"):
         m = MR_URL_RE.search(it.get("text") or "")
         if m and re.search(r"\breview", it.get("text") or "", re.I):
@@ -627,7 +632,27 @@ def handle_item(con, prof, cfg, it: dict) -> None:
             payload["thread_ts"] = payload.get("ts")
         enqueue(con, prof, cfg, "mr-review", it["mr_url"].split("#")[0].rstrip("/"), key=f"review-slack:{it['mr_url']}",
                 source="slack", payload=payload)
-    elif kind in ("dm", "mention", "jira_mention"):
+    elif kind in ("help_request", "mention") and it.get("channel_id") in help_chans:
+        # Help in a team channel (like a teammate): answer in the thread when sure and harmless,
+        # otherwise the exact reply comes to the desk for approval.
+        if AGENT_POST_RE.search(it.get("text") or ""):
+            return  # never answer another agent's (or our own) post: no agent ping-pong
+        if any(x.get("id") == it.get("from_id") for x in cfg["people"].get("deny", [])):
+            log(f"ignored help from denied {it.get('from_name')}"); return
+        thread = it.get("thread_ts") or it["ts"]
+        day_key = f"help-count:{it['channel_id']}:{thread}:{dt.date.today()}"
+        n = (meta_get(con, day_key) or 0) + 1
+        if n > HELP_MAX_PER_THREAD:
+            log(f"help cap reached for thread {thread}"); return
+        meta_set(con, day_key, n)
+        payload["thread_ts"] = thread
+        target = f"{it['channel_id']}:{thread}"
+        # A follow-up while a reply is being worked on runs after it (the lock makes it wait) and
+        # reads the whole thread; one waiting job per thread is enough.
+        if con.execute("SELECT 1 FROM jobs WHERE lock=? AND status IN ('queued','shadow')", (f"channel-help:{target}",)).fetchone():
+            log(f"help follow-up folded into the waiting job for {target}"); return
+        enqueue(con, prof, cfg, "channel-help", target, source="slack", payload=payload, force=True)
+    elif kind in ("dm", "mention", "help_request", "jira_mention"):
         watched = {c["id"] for c in cfg.get("watch_channels", []) if c.get("purpose") in ("questions", "all")}
         uid = it.get("from_id") or ""
         if any(x.get("id") == uid for x in cfg["people"].get("deny", [])):

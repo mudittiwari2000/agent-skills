@@ -98,7 +98,7 @@ def render(cfg: dict) -> str:
             ("Jira projects", ", ".join(cfg.get("jira", {}).get("projects", []))),
             ("Jira mentions", "yes" if cfg.get("jira", {}).get("enabled", True) else "no")]),
         "# Watched channels",
-        "Purpose: review-requests (MR review asks start a review), questions (likely-for-you messages get a draft), all.",
+        "Purpose: review-requests (MR review asks start a review), questions (likely-for-you messages get a draft), all (reviews, plus help and questions answered in the thread when Binod is sure and it is harmless; otherwise the reply waits for your approval in the desk).",
         _table(["Channel id", "Name", "Purpose"], [[c.get("id", ""), c.get("name", ""), c.get("purpose", "")]
                                                     for c in cfg.get("watch_channels", [])]),
         "# Binod may reply in",

@@ -529,7 +529,7 @@
           },
           {
             "title": "Comment rounds, review requests and testing requests end to end",
-            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line. Every message Binod replies to gets a :robot_face: reaction.",
+            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line. Every message Binod replies to gets a :robot_face: reaction. In #platform-devs it also helps with questions like a teammate: sure and harmless answers go in the thread, anything else waits for approval in the desk.",
             "done": true
           },
           {

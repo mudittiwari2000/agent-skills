@@ -15,8 +15,10 @@ Always: search keywords ["<@{owner_id}>"] with filters "after:{oldest_date}" acr
 ## 4. Watched channels
 For each entry in {watch}: `slack_read_channel` with oldest {oldest}. Emit an item when:
 - purpose is "review-requests" or "all" and the message (or a reply in its thread) asks for an MR review and contains a merge-request URL. Use kind "review_request", with `mr_url` set to the merge-request URL with no fragment.
-- purpose is "questions" or "all", the message is not a review request, and it asks the owner or the whole channel something the owner is likely to answer. Use kind "mention".
-Skip messages written by the owner.
+- purpose is "all", the message is not a review request, and someone asks for help or asks a question a developer on the team could answer (code, tests, CI, local setup, an MR or pipeline, how something works, "anyone available?"). Use kind "help_request". This includes messages to the owner or the whole channel.
+- purpose is "questions", the message is not a review request, and it asks the owner or the whole channel something the owner is likely to answer. Use kind "mention".
+- Thread follow-ups: for messages in this channel from the last 2 days whose thread has replies newer than {oldest}, read the thread. If an Agent Binod reply is in it, emit each newer reply by someone else as "help_request" (with `thread_ts`). Otherwise apply the rules above to the newer replies.
+Skip messages written by the owner, and skip any message that is another agent's or Binod's post (it opens with an "auto-reply from Agent …" line or an agent emoji such as :robot_face: or :agent-perry:). Never emit a message twice.
 
 ## 5. Jira ({include_jira})
 Only if this says "yes": find issues in projects [{jira_projects}] updated in the last 20 minutes where someone other than the owner commented and mentioned the owner. Use search_issues, then get_comments. Emit kind "jira_mention" with `jira_key`, the comment text, `from_name`, `permalink` set to the focused-comment URL, `channel_id` "jira" and `ts` set to the comment id.
