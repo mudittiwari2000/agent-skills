@@ -761,10 +761,32 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         # List changes are worked out by a read-only job and applied by the watcher itself.
         enqueue(con, prof, cfg, "allowlist", f"desk:{payload.get('ts') or uuid.uuid4().hex[:8]}",
                 source=source, payload={**payload, "text": text}, force=True)
+    elif (ref := re.match(r"#(\d+)\b", text)) and follow_up(con, prof, int(ref.group(1)), text):
+        pass  # a message about job #N goes into that job's own session, like a follow-up in the terminal
     elif text:
         # Free text: a full worker session handles it like a prompt typed in the terminal.
         enqueue(con, prof, cfg, "command", f"desk:{payload.get('ts') or uuid.uuid4().hex[:8]}",
                 source=source, payload={**payload, "text": text}, force=True)
+
+
+def follow_up(con, prof, jid: int, text: str) -> bool:
+    """Send the owner's desk message into job #jid's session instead of starting a parallel job
+    that would work the same branch (jobs 75/78, 17 Dec 2026). False if the job can't take it."""
+    j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    if not j or not j["session_id"] or j["status"] in ("rejected",):
+        return False
+    msg = (f"The owner wrote in the agent desk about this job: \"{text}\"\n"
+           "Answer it and act on it, continuing the whole workflow from where you are. Permissions are unchanged: "
+           "if it needs one you don't have, finish needs_approval. Same rules; finish with a verdict.")
+    if j["status"] in ("running", "queued"):
+        p = json.loads(j["payload"] or "{}")
+        p.setdefault("followups", []).append(text)
+        con.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(p), jid)); con.commit()
+        notify(prof, "ok", f"#{jid} is working; I'll pass your message on when this run ends")
+        return True
+    con.execute("UPDATE jobs SET status='queued', finished=NULL, prompt=? WHERE id=?", (msg, jid)); con.commit()
+    notify(prof, "ok", f"Passed to #{jid}; it carries on from where it was")
+    return True
 
 
 def set_cfg(prof, **kv):
@@ -1021,6 +1043,14 @@ def finish(con, prof, jid, logf: Path) -> None:
     upd = dict(summary=v.get("summary", ""), cost_usd=cost, turns=(j["turns"] or 0) + (data.get("num_turns") or 0),
                links=json.dumps(links), approval_ask=v.get("approval_ask"))
     head = f"#{jid} {j['workflow']} · {short(j['target'])}"
+    fups = json.loads(j["payload"] or "{}").get("followups") or []
+    if fups and status in ("done", "blocked", "failed", "waiting"):
+        p = json.loads(j["payload"] or "{}"); p["followups"] = []
+        con.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(p), jid)); con.commit()
+        j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        status, v = "waiting", {**v, "recheck_in_s": 60}
+        v["summary"] = v.get("summary", "")  # resumes in a minute with the owner's messages
+        meta_set(con, f"followup-{jid}", fups)
     changes = v.get("allowlist_changes") or []
     if j["workflow"] == "allowlist" and changes and j["source"] == "desk":
         p = json.loads(j["payload"] or "{}")
@@ -1038,8 +1068,14 @@ def finish(con, prof, jid, logf: Path) -> None:
         return
     if status == "waiting" and (j["attempts"] or 0) < 40:
         wake = now() + dt.timedelta(seconds=max(60, min(3600, v.get("recheck_in_s") or 300)))
+        fu = meta_get(con, f"followup-{jid}", None)
         upd.update(status="sleeping", wake_at=iso(wake),
-                   prompt="Recheck now and continue where you left off. Same rules; finish with a verdict.")
+                   prompt=("The owner wrote in the agent desk while you were working: "
+                           + " / ".join(f'"{x}"' for x in fu) + "\nAnswer and act on it, continuing the whole workflow. "
+                           "Same rules; finish with a verdict.") if fu else
+                          "Recheck now and continue where you left off. Same rules; finish with a verdict.")
+        if fu:
+            meta_set(con, f"followup-{jid}", None)
     elif status == "needs_approval":
         plays = [p for p in v.get("play_jobs") or [] if isinstance(p.get("id"), int)]
         p = json.loads(j["payload"] or "{}")
