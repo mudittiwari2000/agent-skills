@@ -54,6 +54,7 @@ In your agent-desk channel:
 |---|---|
 | `status` | Mode, spend today, last 10 jobs |
 | `approve 12` / `reject 12` | Resumes job 12 with its approval permissions, or drops it. Approving is the override: the Slack conversation ids (C…/D…/G…) in the job's "On approval" line become a send grant for that job alone, in both guards (`job_grants` in the Slack send allowlist, removed when the run ends, 3 h at most) |
+| `resume 12 [note]` | Continues blocked or failed job 12 in its own session once you've unblocked it (a bare `resume` only unpauses Binod) |
 | `send` / `approve` with no number | Approves the one waiting job; lists them when more than one waits |
 | `run 12` | Runs a job that shadow mode or `notify` autonomy held back |
 | `play 12` | Approves job 12 when it waits on a manual CI job (a stage gate): the guard then lets it play exactly the job ids it listed, nothing else |

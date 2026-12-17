@@ -726,6 +726,16 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         reject(con, prof, int(num.group(1)))
     elif verb == "run" and num:
         promote(con, prof, int(num.group(1)))
+    elif verb == "resume" and num:
+        # Continue a job that finished blocked or failed, in its own session, once the owner unblocked it.
+        jid = int(num.group(1))
+        extra = rest[num.end():].strip()
+        n = con.execute("UPDATE jobs SET status='queued', finished=NULL, prompt=? WHERE id=? AND status IN ('blocked','failed') "
+                        "AND session_id IS NOT NULL",
+                        ("The user says you're unblocked" + (f": \"{extra}\"" if extra else "") +
+                         ". Continue where you left off. Same rules; finish with a verdict.", jid)).rowcount
+        con.commit()
+        notify(prof, "ok" if n else "blocked", f"#{jid} resumed" if n else f"#{jid} isn't blocked or failed")
     elif verb == "pause":
         set_cfg(prof, paused=True); notify(prof, "ok", "Paused. Running jobs finish; nothing new starts.")
     elif verb == "resume":
