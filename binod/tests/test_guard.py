@@ -32,6 +32,8 @@ cases=[
  ("jira transition no perm", run("mcp__plugin_acme_jira__transition_to_status",{}),"DENY"),
  ("jira comment no discl", run("mcp__plugin_acme_jira__add_comment",{"body":"x"},"jira_write"),"DENY"),
  ("slack draft ok", run("mcp__claude_ai_Slack__slack_send_message_draft",{"message":"x"},"slack_draft"),"allow"),
+ ("slack draft without perm, any DM", run("mcp__claude_ai_Slack__slack_send_message_draft",{"channel_id":"D0ANYONE","message":"x"},""),"allow"),
+ ("approved grant via env", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"C0PLAT","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"allow"),
  ("slack send no perm", run("mcp__claude_ai_Slack__slack_send_message",{"message":"🤖 Agent Binod x"},"slack_draft"),"DENY"),
  ("slack send no discl", run("mcp__claude_ai_Slack__slack_send_message",{"message":"x"},"slack_send"),"DENY"),
  ("slack send discl", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"C0PLAT","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"allow"),

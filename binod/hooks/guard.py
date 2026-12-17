@@ -11,7 +11,8 @@ BINOD_ALLOW list includes that category:
   gitlab_write   MR notes, replies, resolves, MR create/update, glab api writes
   jira_write     comments, transitions, field updates
   slack_send     messages, replies, reactions, canvases (posts as the user)
-  slack_draft    unsent drafts the user sends themselves
+  slack_draft    unsent drafts the user sends themselves (no longer checked: drafts are
+                 allowed in every job, to any conversation, since 17 Dec 2026)
   artifact_write publishing or editing claude.ai artifacts
   canvas_sync    replace control-canvas tables with the exact content Binod prepared (internal)
   ci_play        playing a manual CI job, and only the job ids the user approved
@@ -202,7 +203,7 @@ def check_tool(name, inp):
     if name.startswith("mcp__claude_ai_Slack__"):
         tool = name.rsplit("__", 1)[1]
         if tool == "slack_send_message_draft":
-            need("slack_draft", "A Slack draft")
+            return  # unsent drafts are allowed in every job, to any conversation (user, 17 Dec 2026)
         elif tool in ("slack_send_message", "slack_schedule_message"):
             need("slack_send", "A Slack message")
             send_ok = set(filter(None, os.environ.get("BINOD_SEND_ALLOW", "").split(",")))

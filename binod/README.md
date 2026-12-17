@@ -38,7 +38,7 @@ Jira mentions ──────────────────────
 
 ### Safety, enforced by hooks rather than the prompt
 
-`hooks/guard.py` is loaded only into worker sessions (`--settings worker-settings.json`), so interactive sessions are unaffected. It allows a call only when the job's permissions include its category: `git_push`, `gitlab_write`, `jira_write`, `slack_send`, `slack_draft` or `artifact_write`.
+`hooks/guard.py` is loaded only into worker sessions (`--settings worker-settings.json`), so interactive sessions are unaffected. It allows a call only when the job's permissions include its category: `git_push`, `gitlab_write`, `jira_write`, `slack_send` or `artifact_write`. Unsent Slack drafts are allowed in every job, to any conversation (Binod's guard and the Slack send guard), so a refused send always leaves a ready draft where it belongs.
 
 Some things are blocked for every job: merging or approving MRs, creating or pushing tags, pushing to protected branches, `--force` without lease, asking a question (nobody is there), scheduling crons, and editing Binod's config, hooks, settings or the Slack allowlist.
 
@@ -53,13 +53,14 @@ In your agent-desk channel:
 | You type | Binod does |
 |---|---|
 | `status` | Mode, spend today, last 10 jobs |
-| `approve 12` / `reject 12` | Resumes job 12 with its approval permissions, or drops it |
+| `approve 12` / `reject 12` | Resumes job 12 with its approval permissions, or drops it. Approving is the override: the Slack conversation ids (C…/D…/G…) in the job's "On approval" line become a send grant for that job alone, in both guards (`job_grants` in the Slack send allowlist, removed when the run ends, 3 h at most) |
+| `send` / `approve` with no number | Approves the one waiting job; lists them when more than one waits |
 | `run 12` | Runs a job that shadow mode or `notify` autonomy held back |
 | `play 12` | Approves job 12 when it waits on a manual CI job (a stage gate): the guard then lets it play exactly the job ids it listed, nothing else |
 | `pause` / `resume` | Stops or restarts new jobs (running ones finish) |
 | `mode live` / `mode shadow` | Shadow mode tells you what it *would* run and runs nothing |
-| `ship PROJ-123` | Runs ship-it on that ticket |
-| "add Sunil's DM to the allowlist" (any message about the allowlist, reply list or people lists) | An `allowlist` job resolves the Slack ids (read-only); the watcher applies the change to Binod's lists and the Slack send allowlist, and a `canvas-sync` job writes the same tables onto the control canvas (the guard lets it write only those exact tables). Ambiguous asks come back as `approve N` |
+| `ship PROJ-123` (or `ship-it <ticket link>`) | Runs ship-it on the Jira key found in the message |
+| "add Sunil's DM to the allowlist" (any message about the allowlist, reply list or people lists) | An `allowlist` job resolves the Slack ids (read-only); the watcher applies the change to Binod's lists and the Slack send allowlist (a reply-list add of a conversation is mirrored into Always, so both guards agree), and a `canvas-sync` job writes the same tables onto the control canvas (the guard lets it write only those exact tables). Ambiguous asks come back as `approve N` |
 | `canvas reset` | Drops a stuck canvas hold so the canvas wins again |
 | `review <MR url>` | Reviews that MR now |
 | anything else | A full session handles it, e.g. "suggest stories about the billing page" |

@@ -529,6 +529,30 @@ def sync_slack_allowlist(prof, lists: dict, by: str = "user (control canvas)") -
     log("slack allowlist synced from dashboard")
 
 
+def job_grants(prof, jid: int, ids=(), reason: str = "") -> None:
+    """Write (ids given) or clear (no ids) a job's temporary grants in the Slack send-guard allowlist.
+    The guard honours .job_grants[] only for that BINOD_JOB and before expires."""
+    path_cmd = prof.get("slack_allowlist_path_cmd")
+    if not path_cmd:
+        return
+    p = Path(subprocess.run(path_cmd, capture_output=True, text=True).stdout.strip())
+    if not p.exists():
+        return
+    cur = json.loads(p.read_text())
+    keep = [g for g in cur.get("job_grants", []) if str(g.get("job")) != str(jid)
+            and g.get("expires", "") > iso()]
+    exp = iso(now() + dt.timedelta(hours=3))
+    keep += [{"id": i, "job": str(jid), "expires": exp, "by": "user (agent desk approve)",
+              "reason": reason.strip()[:300]} for i in ids]
+    if keep == cur.get("job_grants", []):
+        return
+    cur["job_grants"] = keep
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cur, indent=2))
+    os.chmod(tmp, 0o600)
+    tmp.replace(p)
+
+
 QUIET_DONE = {"canvas-sync"}
 SLACK_ID_RE = re.compile(r"^[UWCDG][A-Z0-9]{6,}$")
 
@@ -539,6 +563,14 @@ def apply_allowlist_changes(con, prof, changes: list, quote: str, jid: int) -> N
     import canvas as cv
     full, saved = load_config(), (json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {})
     stamp, done, errs, touched = dt.date.today().isoformat(), [], [], set()
+    # A reply-list add is useless without the Slack send guard's grant too (job 70, 17 Dec 2026):
+    # mirror every reply_in add of a conversation id into always. Removals are not mirrored, so
+    # revoking Binod never revokes the owner's own standing grant.
+    have = {(c.get("list"), str(c.get("id", "")).strip()) for c in changes}
+    changes = list(changes) + [{**c, "list": "always"} for c in changes
+                               if c.get("list") == "reply_in" and c.get("op") == "add"
+                               and re.match(r"^[CDG]", str(c.get("id", "")).strip())
+                               and ("always", str(c.get("id", "")).strip()) not in have]
     for ch in changes:
         key, cid, op = ch.get("list"), str(ch.get("id", "")).strip(), ch.get("op")
         if key not in cv.LISTS or op not in ("add", "remove") or not SLACK_ID_RE.match(cid):
@@ -665,7 +697,8 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|play|reject|no|run|pause|resume|status|mode|ship|review|cancel|canvas)\b\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
+JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
 ALLOWLIST_RE = re.compile(r"\b(allow[\s-]?list|white[\s-]?list|deny[\s-]?list|black[\s-]?list|block[\s-]?list|"
@@ -676,9 +709,19 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
     text = (text or "").strip()
     m = DESK_RE.match(text)
     verb, rest = (m.group(1).lower(), m.group(2).strip()) if m else ("", text)
+    verb = "ship" if verb.startswith("ship") else verb
     num = re.match(r"#?(\d+)\b", rest)
-    if verb in ("approve", "go", "play") and num:
+    key = JIRA_KEY_RE.search(rest.upper()) if verb == "ship" else None
+    if verb in ("approve", "go", "play", "send") and num:
         approve(con, prof, int(num.group(1)))
+    elif verb in ("approve", "go", "play", "send") and len(rest) <= 20:
+        # A bare "send" / "approve" means the one job waiting, if there is exactly one.
+        waiting = con.execute("SELECT id, workflow, target FROM jobs WHERE status='awaiting_approval' ORDER BY id").fetchall()
+        if len(waiting) == 1:
+            approve(con, prof, waiting[0]["id"])
+        else:
+            notify(prof, "blocked", f"{len(waiting)} jobs are waiting; say which one",
+                   lines=[f"`approve {w['id']}`: {w['workflow']} {short(w['target'])}" for w in waiting] or ["Nothing is waiting."])
     elif verb in ("reject", "no", "cancel") and num:
         reject(con, prof, int(num.group(1)))
     elif verb == "run" and num:
@@ -696,8 +739,8 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         lines = [f"mode {s['mode']} · paused {s['paused']} · spent today ${s['spent_today_usd']}"]
         lines += [f"#{j['id']} {j['workflow']} {short(j['target'])}: {j['status']}" for j in s["jobs"][:10]]
         notify(prof, "ok", "Binod status", lines=lines)
-    elif verb == "ship" and rest:
-        enqueue(con, prof, cfg, "ship-it", rest.split()[0].upper(), source=source, payload={**payload, "text": text}, force=True)
+    elif verb == "ship" and key:
+        enqueue(con, prof, cfg, "ship-it", key.group(1), source=source, payload={**payload, "text": text}, force=True)
     elif verb == "review" and rest.startswith("http"):
         enqueue(con, prof, cfg, "mr-review", rest.split()[0], source=source, payload=payload, force=True)
     elif ALLOWLIST_RE.search(text):
@@ -733,6 +776,13 @@ def approve(con, prof, jid: int):
         return
     plays = p.pop("play_pending", None) or []
     extra = {"ci_play"} if plays else set()
+    # The owner's approval is the override (17 Dec 2026): the job may send to the Slack
+    # conversations its ask names, in Binod's guard and the Slack send guard, until it finishes.
+    grant = sorted(set(re.findall(r"\b([CDG](?=[A-Z]*\d)[A-Z0-9]{8,})\b", j["approval_ask"] or "")))
+    if grant:
+        p["send_grant"] = grant
+        extra |= {"slack_send"}
+        job_grants(prof, jid, grant, j["approval_ask"] or "")
     p["play_jobs"] = [x["id"] for x in plays]
     allow = ",".join(sorted(set(filter(None, (j["allow"] or "").split(","))) | set(wf.get("allow", []))
                             | set(wf.get("approve_allow", [])) | extra))
@@ -741,7 +791,7 @@ def approve(con, prof, jid: int):
                         + (f"You may play only CI job(s) {', '.join(map(str, p['play_jobs']))}, once each.\n" if plays else "")
                         + "Then finish with your verdict as before.", json.dumps(p), jid))
     con.commit()
-    notify(prof, "ok", f"#{jid} approved, resuming")
+    notify(prof, "ok", f"#{jid} approved, resuming" + (f" (may send in {', '.join(grant)})" if grant else ""))
 
 
 def reject(con, prof, jid: int):
@@ -864,7 +914,8 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
            "BINOD_ALLOW": j["allow"] or "",
            "BINOD_PLAY_JOBS": ",".join(str(x) for x in json.loads(j["payload"] or "{}").get("play_jobs") or []),
-           "BINOD_SEND_ALLOW": ",".join(c["id"] for c in cfg.get("binod_send", []) if c.get("id")),
+           "BINOD_SEND_ALLOW": ",".join([c["id"] for c in cfg.get("binod_send", []) if c.get("id")]
+                                        + (json.loads(j["payload"] or "{}").get("send_grant") or [])),
            "BINOD_CANVAS_ID": prof.get("control_canvas_id") or "",
            "BINOD_CANVAS_BLOCKS": ",".join(json.loads(j["payload"] or "{}").get("canvas_blocks") or [])}
     return cmd, env, sid
@@ -988,6 +1039,8 @@ def finish(con, prof, jid, logf: Path) -> None:
         upd.update(status="done" if status == "done" else ("blocked" if status == "blocked" else "failed"), finished=iso())
         notify(prof, {"done": "ok", "blocked": "blocked"}.get(status, "failed"), f"{head}: {status}",
                lines=[v.get("summary", "")], links=links)
+    if upd["status"] != "sleeping":
+        job_grants(prof, jid)  # an approval's send grant lasts one run
     sets = ", ".join(f"{k}=?" for k in upd)
     con.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*upd.values(), jid))
     con.commit()
