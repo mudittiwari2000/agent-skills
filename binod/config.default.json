@@ -167,6 +167,27 @@
       ],
       "approve_allow": [],
       "prompt": "The latest pipeline on your MR {target} failed.\n\nRead the failed jobs' logs (glab ci view / glab api jobs/:id/trace). Classify each failure: code (this MR broke it, including a test or spec on the target branch the MR must update), flaky or infra (passes on retry or fails on the target branch too), or config. Never retry, cancel or start pipelines, and never push an empty commit to re-run one; the user does that. For a code failure, fix it in the MR's worktree, run the same check locally, commit.\n\nBefore pushing: git fetch, and if the target branch moved since your merge, merge it again and re-check the version against main and other open MRs. Push with a normal push (never force, never to a protected branch). After pushing, update anything the MR description says that is now wrong (for example its Version line) and finish done with the merge or fix commit, the new version and the check results. If a check fails and you can't fix it in this MR's scope, don't push; finish blocked with the failure.\n\nFor flaky or infra, finish done with the evidence and the job link, and say the user should retry the job."
+    },
+    "allowlist": {
+      "enabled": true,
+      "autonomy": "auto",
+      "model": "opus",
+      "timeout_min": 20,
+      "allow": [],
+      "approve_allow": [],
+      "prompt": "The owner asked in the agent desk to change Binod's lists: \"{text}\"\n\nWork out the exact change and return it in allowlist_changes. Binod's watcher applies it after you finish; you can't and mustn't edit any file, canvas or allowlist yourself.\n\nThe lists:\n- reply_in: where Binod may send messages itself (with the 🤖 line).\n- always: the Slack send guard's always list (any session may send there).\n- drafts: where unsent drafts are allowed.\n- people_allow / people_deny: whose DMs and mentions outside watched channels Binod handles, or ignores.\n\nReading the ask:\n- \"let Binod reply to / message X\", or \"allow X\" with no list named: add to reply_in and always.\n- \"always allow sends to X\" (for interactive sessions too): always.\n- \"drafts only\" or \"drafts for X\": drafts.\n- \"handle / watch X's DMs\": people_allow. \"ignore X\": people_deny.\n- remove, revoke, stop, disallow: op remove on the same lists.\n\nIds: look them up with the Slack tools (search users and channels). For a person, add their user id (U…), and also their DM channel id (D…) when you can find it, as separate entries on each list. people lists take only the user id. Names: \"#channel\", \"DM Full Name (U…)\" or \"Group DM: names\". In reason, give the scope in a few words when the ask names one; the watcher adds the owner's words and the date.\n\nIf every target resolves to exactly one id and the list is clear, finish done with allowlist_changes. If anything is ambiguous (two people with that name, an unclear list), finish needs_approval with allowlist_changes holding your best reading and approval_ask saying it in plain words, so the owner can approve it or say what to change. If nothing resolves, finish blocked saying what you need."
+    },
+    "canvas-sync": {
+      "enabled": true,
+      "internal": true,
+      "autonomy": "auto",
+      "model": "sonnet",
+      "timeout_min": 15,
+      "allow": [
+        "canvas_sync"
+      ],
+      "approve_allow": [],
+      "prompt": "{text}"
     }
   },
   "binod_send": []

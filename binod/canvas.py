@@ -47,6 +47,37 @@ def _table(head, rows):
     return "\n".join(out)
 
 
+# Lists the owner may also change from the agent desk: key -> (config path, canvas heading, columns).
+LISTS = {
+    "reply_in": (("binod_send",), "Binod may reply in", ["Id", "Name"]),
+    "people_allow": (("people", "allow"), "People / Allow", ["Slack user id", "Name"]),
+    "people_deny": (("people", "deny"), "People / Deny", ["Slack user id", "Name"]),
+    "always": (("slack_allowlist", "always"), "Slack send allowlist / Always", ["Id", "Name", "Reason"]),
+    "drafts": (("slack_allowlist", "drafts"), "Slack send allowlist / Drafts", ["Id", "Name", "Reason"]),
+}
+
+
+def get_list(cfg: dict, key: str) -> list:
+    path, cur = LISTS[key][0], cfg
+    for k in path[:-1]:
+        cur = cur.get(k) or {}
+    return list(cur.get(path[-1]) or [])
+
+
+def table_md(cfg: dict, key: str) -> str:
+    """The exact table Binod writes for one list (the canvas guard only lets a job write these bytes)."""
+    cols = LISTS[key][2]
+    fields = [c.lower().replace("slack user id", "id") for c in cols]
+    return _table(cols, [[e.get(f, "") for f in fields] for e in get_list(cfg, key)])
+
+
+def block_hash(md: str) -> str:
+    """Whitespace-normalised sha256 of a canvas block; the guard computes the same."""
+    import hashlib
+    norm = "\n".join(ln.rstrip() for ln in md.strip().replace("\r\n", "\n").split("\n"))
+    return hashlib.sha256(norm.encode()).hexdigest()
+
+
 def render(cfg: dict) -> str:
     wh = cfg.get("work_hours", {})
     days = ", ".join(DAYS[d - 1].capitalize() for d in wh.get("days", []))
@@ -55,7 +86,8 @@ def render(cfg: dict) -> str:
     parts = [
         "::: {.callout}\nEdit the tables and lists below; Binod reads this canvas at every scan (5 min in work hours). "
         "Keep the headings and column order. Bad lines are reported in the agent desk and the last good settings stay "
-        "in force. Pause, mode and approvals are commands in the channel: `pause`, `resume`, `mode live`, `approve 12`, `play 12`, `status`.\n:::",
+        "in force. Pause, mode and approvals are commands in the channel: `pause`, `resume`, `mode live`, `approve 12`, `play 12`, `status`. "
+        "The allowlists can also be changed by asking in the channel (\"add Sunil's DM to the allowlist\"); Binod updates this canvas to match.\n:::",
         "# Schedule and limits",
         "\n".join(f"- {k}: {v}" for k, v in [
             ("Time zone", wh.get("tz", "UTC")), ("Work days", days), ("Work starts", wh.get("start", "09:00")),
@@ -72,14 +104,14 @@ def render(cfg: dict) -> str:
         "# Binod may reply in",
         "The only channels or DMs where Binod may send a message itself (posts carry the 🤖 Agent Binod line). "
         "Everywhere else it leaves unsent drafts for you. Binod's alerts to the agent desk use the bot and are separate.",
-        _table(["Id", "Name"], [[c.get("id", ""), c.get("name", "")] for c in cfg.get("binod_send", [])]),
+        table_md(cfg, "reply_in"),
         "# People",
         f"- Handle: {p.get('mode', 'allowlist')}",
         "Whose DMs (and @mentions outside watched channels) Binod investigates and drafts replies to. "
         "allowlist = only the people under Allow (empty = no DMs); everyone = everybody except Deny. "
         "Messages in watched channels are handled for anyone not under Deny.",
-        "## Allow", _table(["Slack user id", "Name"], [[x.get("id", ""), x.get("name", "")] for x in p.get("allow", [])]),
-        "## Deny", _table(["Slack user id", "Name"], [[x.get("id", ""), x.get("name", "")] for x in p.get("deny", [])]),
+        "## Allow", table_md(cfg, "people_allow"),
+        "## Deny", table_md(cfg, "people_deny"),
         "# GitLab",
         "\n".join([f"- Skip draft MRs: {'yes' if g.get('skip_drafts', True) else 'no'}",
                    f"- Projects allowed: {', '.join(g.get('projects_allow', [])) or 'all'}",
@@ -92,11 +124,11 @@ def render(cfg: dict) -> str:
         _table(["Workflow", "Enabled", "Autonomy", "Model", "Timeout min", "Allowed", "On approval"],
                [[n, "yes" if w.get("enabled", True) else "no", w.get("autonomy", "notify"), w.get("model", "opus"),
                  w.get("timeout_min", 60), ", ".join(w.get("allow", [])), ", ".join(w.get("approve_allow", []))]
-                for n, w in sorted(cfg.get("workflows", {}).items())]),
+                for n, w in sorted(cfg.get("workflows", {}).items()) if not w.get("internal")]),
         "# Slack send allowlist",
         "Enforced by the Slack send guard for every session. Always = may send there; Drafts = may leave an unsent draft.",
-        "## Always", _table(["Id", "Name", "Reason"], [[e.get("id", ""), e.get("name", ""), e.get("reason", "")] for e in sl.get("always", [])]),
-        "## Drafts", _table(["Id", "Name", "Reason"], [[e.get("id", ""), e.get("name", ""), e.get("reason", "")] for e in sl.get("drafts", [])]),
+        "## Always", table_md(cfg, "always"),
+        "## Drafts", table_md(cfg, "drafts"),
     ]
     return "\n\n".join(parts) + "\n"
 

@@ -13,6 +13,7 @@ BINOD_ALLOW list includes that category:
   slack_send     messages, replies, reactions, canvases (posts as the user)
   slack_draft    unsent drafts the user sends themselves
   artifact_write publishing or editing claude.ai artifacts
+  canvas_sync    replace control-canvas tables with the exact content Binod prepared (internal)
   ci_play        playing a manual CI job, and only the job ids the user approved
                  (BINOD_PLAY_JOBS); retries, cancels and new pipelines are refused
   artifact_status  (scan only) dashboard status/ and commands/ documents
@@ -28,6 +29,7 @@ Slack messages, Jira comments) must carry the disclosure marker
 add it themselves from AGENT_DISCLOSURE; other routes are checked here.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -121,6 +123,29 @@ def check_bash(cmd):
         decide("Post to Slack through the Slack tools so the send guard sees it.")
 
 
+def block_hash(md):
+    """Same normalisation as canvas.block_hash."""
+    norm = "\n".join(ln.rstrip() for ln in str(md or "").strip().replace("\r\n", "\n").split("\n"))
+    return hashlib.sha256(norm.encode()).hexdigest()
+
+
+def check_canvas_sync(inp):
+    """The canvas-sync job may only replace sections of the control canvas with the exact
+    tables the watcher rendered after a desk allowlist change (hashes in BINOD_CANVAS_BLOCKS)."""
+    cid, blocks = os.environ.get("BINOD_CANVAS_ID", ""), set(filter(None, os.environ.get("BINOD_CANVAS_BLOCKS", "").split(",")))
+    if not cid or str(inp.get("canvas_id", "")) != cid:
+        decide("canvas_sync may edit only the control canvas.")
+    secs = inp.get("sections") or ([{"edit_type": inp.get("action"), "section_id": inp.get("section_id"),
+                                     "content": inp.get("content")}] if inp.get("action") else [])
+    if not secs:
+        decide("canvas_sync needs explicit section replacements.")
+    for sec in secs:
+        if sec.get("edit_type") != "replace" or not sec.get("section_id"):
+            decide("canvas_sync may only replace existing sections, never append, prepend or delete.")
+        if block_hash(sec.get("content")) not in blocks:
+            decide("canvas_sync may only write the exact tables Binod prepared; copy them byte for byte.")
+
+
 def check_ci(c):
     """CI actions: play only an approved manual job; never retry, cancel, erase or start pipelines."""
     play = [m.group(1) for m in re.finditer(r"\bglab\s+(?:ci\s+trigger|job\s+play)\s+(?:\S+\s+)*?(\d+)\b", c)]
@@ -186,6 +211,8 @@ def check_tool(name, inp):
                 decide(f"Binod may send only in its own reply list ({', '.join(sorted(send_ok)) or 'empty'}); "
                        f"'{dest}' is not on it. Leave an unsent draft instead, or finish needs_approval.")
             need_disclosure(inp.get("message") or inp.get("text") or blob, "A Slack message")
+        elif tool == "slack_update_canvas" and "canvas_sync" in ALLOW:
+            check_canvas_sync(inp)
         elif re.search(r"(create_canvas|update_canvas)", tool):
             decide("Binod jobs don't create or edit canvases; the control canvas is the user's.")
         elif re.search(r"add_reaction", tool):

@@ -58,6 +58,8 @@ In your agent-desk channel:
 | `pause` / `resume` | Stops or restarts new jobs (running ones finish) |
 | `mode live` / `mode shadow` | Shadow mode tells you what it *would* run and runs nothing |
 | `ship PROJ-123` | Runs ship-it on that ticket |
+| "add Sunil's DM to the allowlist" (any message about the allowlist, reply list or people lists) | An `allowlist` job resolves the Slack ids (read-only); the watcher applies the change to Binod's lists and the Slack send allowlist, and a `canvas-sync` job writes the same tables onto the control canvas (the guard lets it write only those exact tables). Ambiguous asks come back as `approve N` |
+| `canvas reset` | Drops a stuck canvas hold so the canvas wins again |
 | `review <MR url>` | Reviews that MR now |
 | anything else | A full session handles it, e.g. "suggest stories about the billing page" |
 

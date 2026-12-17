@@ -466,6 +466,8 @@ def scan(con, prof, cfg) -> None:
                 mark_seen(con, key)
                 notify(prof, "blocked", "Control canvas: fix these lines (last good settings stay in force)",
                        lines=["• " + e for e in errs[:15]])
+        elif canvas_hold_blocks(con, prof, cfg, new):
+            log("scan: canvas apply held until it shows the desk allowlist change")
         else:
             # The scan model copies the canvas text; apply a change only when two scans in a
             # row return identical settings, so a copying slip never changes policy.
@@ -504,7 +506,7 @@ def apply_dashboard_config(con, prof, cfg, new: dict) -> None:
     notify(prof, "ok", "Settings updated from the control canvas", lines=[", ".join(changed)])
 
 
-def sync_slack_allowlist(prof, lists: dict) -> None:
+def sync_slack_allowlist(prof, lists: dict, by: str = "user (control canvas)") -> None:
     """Mirror dashboard always/drafts lists into the Slack send-guard allowlist.
     self/once/used stay untouched; only the user edits the dashboard."""
     path_cmd = prof.get("slack_allowlist_path_cmd")
@@ -518,13 +520,90 @@ def sync_slack_allowlist(prof, lists: dict) -> None:
     for k in ("always", "drafts"):
         if k in lists:
             prev = {e.get("id"): e for e in cur.get(k, [])}
-            cur[k] = [{**prev.get(e["id"], {"granted": stamp, "by": "user (control canvas)"}), **{x: v for x, v in e.items() if v}}
+            cur[k] = [{**prev.get(e["id"], {"granted": stamp, "by": by}), **{x: v for x, v in e.items() if v}}
                       for e in lists[k]]
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(cur, indent=2))
     os.chmod(tmp, 0o600)
     tmp.replace(p)
     log("slack allowlist synced from dashboard")
+
+
+QUIET_DONE = {"canvas-sync"}
+SLACK_ID_RE = re.compile(r"^[UWCDG][A-Z0-9]{6,}$")
+
+
+def apply_allowlist_changes(con, prof, changes: list, quote: str, jid: int) -> None:
+    """Apply list changes the owner asked for in the agent desk. Only the watcher writes
+    these files; jobs never can (the guard blocks Binod's own config and the allowlist)."""
+    import canvas as cv
+    full, saved = load_config(), (json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {})
+    stamp, done, errs, touched = dt.date.today().isoformat(), [], [], set()
+    for ch in changes:
+        key, cid, op = ch.get("list"), str(ch.get("id", "")).strip(), ch.get("op")
+        if key not in cv.LISTS or op not in ("add", "remove") or not SLACK_ID_RE.match(cid):
+            errs.append(f"skipped {op} {cid or '?'} on {key}: not a valid list change"); continue
+        rows = cv.get_list(full, key)
+        name = (ch.get("name") or "").strip() or cid
+        if op == "add":
+            row = {"id": cid, "name": name}
+            if key in ("always", "drafts"):
+                row["reason"] = (f'User ({stamp}) in the agent desk: "{quote.strip()[:300]}"'
+                                 + (f" Scope: {ch['reason'].strip()[:200]}" if ch.get("reason") else ""))
+            rows = [r for r in rows if r.get("id") != cid] + [row]
+            done.append(f"+ {name} ({cid}) → {cv.LISTS[key][1]}")
+        else:
+            if not any(r.get("id") == cid for r in rows):
+                errs.append(f"{name} ({cid}) was not on {cv.LISTS[key][1]}"); continue
+            rows = [r for r in rows if r.get("id") != cid]
+            done.append(f"− {name} ({cid}) from {cv.LISTS[key][1]}")
+        path = cv.LISTS[key][0]
+        for tgt in (full, saved):
+            cur = tgt
+            for k in path[:-1]:
+                cur = cur.setdefault(k, {})
+            cur[path[-1]] = rows
+        touched.add(key)
+    if touched:
+        save_config({k: v for k, v in saved.items() if k not in RUNTIME_KEYS})
+        if touched & {"always", "drafts"}:
+            sync_slack_allowlist(prof, full.get("slack_allowlist") or {}, by="user (agent desk)")
+        start_canvas_sync(con, prof, load_config(), touched, jid)
+    log(f"allowlist from desk (job {jid}): {done} {errs}")
+    notify(prof, "ok" if done else "blocked", "Allowlist updated from the desk" if done else "Allowlist not changed",
+           lines=done + errs + (["The control canvas is being updated to match; canvas edits wait until it is."] if touched else []))
+
+
+def start_canvas_sync(con, prof, cfg, keys: set, jid: int) -> None:
+    import canvas as cv
+    if not prof.get("control_canvas_id"):
+        return
+    tables = {k: cv.table_md(cfg, k) for k in sorted(keys)}
+    meta_set(con, "canvas_sync_hold", {"keys": sorted(keys), "since": iso()})
+    text = ("Update Binod's control canvas " + prof["control_canvas_id"] + " so these lists match Binod's settings. "
+            "Read the canvas, find the section holding each table below (the table right under the named heading), "
+            "and replace each of those sections with the exact table given, byte for byte, in ONE slack_update_canvas call "
+            "with edit_type replace. Change nothing else. Read the canvas back to check, then finish done.\n\n"
+            + "\n\n".join(f"Heading: {cv.LISTS[k][1]}\nTable:\n{t}" for k, t in tables.items()))
+    enqueue(con, prof, cfg, "canvas-sync", f"canvas:{jid}", source="binod",
+            payload={"text": text, "canvas_blocks": [cv.block_hash(t) for t in tables.values()]}, force=True)
+
+
+def canvas_hold_blocks(con, prof, cfg, new: dict) -> bool:
+    """True while the canvas still lacks a desk allowlist change (applying it would undo the change)."""
+    import canvas as cv
+    hold = meta_get(con, "canvas_sync_hold")
+    if not hold:
+        return False
+    ids = lambda c, k: sorted(r.get("id") for r in cv.get_list(c, k))
+    if all(ids(new, k) == ids(cfg, k) for k in hold["keys"]):
+        meta_set(con, "canvas_sync_hold", None)
+        return False
+    if hold["since"] < iso(now() - dt.timedelta(minutes=30)):
+        notify_once(con, prof, "canvas-sync-stuck", "blocked",
+                    "The control canvas still lacks your desk allowlist change; canvas edits are on hold. "
+                    "Copy the change onto the canvas, or reply `canvas reset` to let the canvas win.")
+    return True
 
 
 MR_URL_RE = re.compile(r"https://[^\s|>]+/-/merge_requests/\d+")
@@ -561,7 +640,11 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|play|reject|no|run|pause|resume|status|mode|ship|review|cancel)\b\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|reject|no|run|pause|resume|status|mode|ship|review|cancel|canvas)\b\s*(.*)$", re.I | re.S)
+
+
+ALLOWLIST_RE = re.compile(r"\b(allow[\s-]?list|white[\s-]?list|deny[\s-]?list|black[\s-]?list|block[\s-]?list|"
+                          r"reply[\s-]?list|may reply in|send list|people (allow|deny))", re.I)
 
 
 def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> None:
@@ -581,6 +664,8 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         set_cfg(prof, paused=False); notify(prof, "ok", "Resumed.")
     elif verb == "mode" and rest in ("shadow", "live"):
         set_cfg(prof, mode=rest); notify(prof, "ok", f"Mode: {rest}")
+    elif verb == "canvas" and rest == "reset":
+        meta_set(con, "canvas_sync_hold", None); notify(prof, "ok", "Canvas hold cleared: the canvas wins from the next scan.")
     elif verb == "status":
         s = status_snapshot(con, load_config())
         lines = [f"mode {s['mode']} · paused {s['paused']} · spent today ${s['spent_today_usd']}"]
@@ -590,6 +675,10 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         enqueue(con, prof, cfg, "ship-it", rest.split()[0].upper(), source=source, payload={**payload, "text": text}, force=True)
     elif verb == "review" and rest.startswith("http"):
         enqueue(con, prof, cfg, "mr-review", rest.split()[0], source=source, payload=payload, force=True)
+    elif ALLOWLIST_RE.search(text):
+        # List changes are worked out by a read-only job and applied by the watcher itself.
+        enqueue(con, prof, cfg, "allowlist", f"desk:{payload.get('ts') or uuid.uuid4().hex[:8]}",
+                source=source, payload={**payload, "text": text}, force=True)
     elif text:
         # Free text: a full worker session handles it like a prompt typed in the terminal.
         enqueue(con, prof, cfg, "command", f"desk:{payload.get('ts') or uuid.uuid4().hex[:8]}",
@@ -612,6 +701,11 @@ def approve(con, prof, jid: int):
         notify(prof, "blocked", f"#{jid} is not waiting for approval"); return
     wf = load_config()["workflows"][j["workflow"]]
     p = json.loads(j["payload"] or "{}")
+    if j["workflow"] == "allowlist" and p.get("allowlist_pending"):
+        apply_allowlist_changes(con, prof, p.pop("allowlist_pending"), p.get("text", ""), jid)
+        con.execute("UPDATE jobs SET status='done', finished=?, payload=? WHERE id=?", (iso(), json.dumps(p), jid))
+        con.commit()
+        return
     plays = p.pop("play_pending", None) or []
     extra = {"ci_play"} if plays else set()
     p["play_jobs"] = [x["id"] for x in plays]
@@ -649,6 +743,11 @@ WORKER_SCHEMA = {
         "recheck_in_s": {"type": ["integer", "null"]},
         "approval_ask": {"type": ["string", "null"], "description": "exactly what will happen on approval"},
         "links": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}},
+        "allowlist_changes": {"type": "array", "description": "allowlist workflow only: the exact list changes the user asked for",
+                              "items": {"type": "object", "required": ["op", "list", "id"], "properties": {
+                                  "op": {"enum": ["add", "remove"]},
+                                  "list": {"enum": ["reply_in", "always", "drafts", "people_allow", "people_deny"]},
+                                  "id": {"type": "string"}, "name": {"type": "string"}, "reason": {"type": "string"}}}},
         "play_jobs": {"type": "array", "description": "with needs_approval: the manual CI jobs to play on approval",
                       "items": {"type": "object", "required": ["id"], "properties": {
                           "id": {"type": "integer"}, "name": {"type": "string"}, "project": {"type": "string"},
@@ -740,7 +839,9 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
            "BINOD_ALLOW": j["allow"] or "",
            "BINOD_PLAY_JOBS": ",".join(str(x) for x in json.loads(j["payload"] or "{}").get("play_jobs") or []),
-           "BINOD_SEND_ALLOW": ",".join(c["id"] for c in cfg.get("binod_send", []) if c.get("id"))}
+           "BINOD_SEND_ALLOW": ",".join(c["id"] for c in cfg.get("binod_send", []) if c.get("id")),
+           "BINOD_CANVAS_ID": prof.get("control_canvas_id") or "",
+           "BINOD_CANVAS_BLOCKS": ",".join(json.loads(j["payload"] or "{}").get("canvas_blocks") or [])}
     return cmd, env, sid
 
 
@@ -828,6 +929,21 @@ def finish(con, prof, jid, logf: Path) -> None:
     upd = dict(summary=v.get("summary", ""), cost_usd=cost, turns=(j["turns"] or 0) + (data.get("num_turns") or 0),
                links=json.dumps(links), approval_ask=v.get("approval_ask"))
     head = f"#{jid} {j['workflow']} · {short(j['target'])}"
+    changes = v.get("allowlist_changes") or []
+    if j["workflow"] == "allowlist" and changes and j["source"] == "desk":
+        p = json.loads(j["payload"] or "{}")
+        if status == "done":
+            apply_allowlist_changes(con, prof, changes, p.get("text", ""), jid)
+        elif status == "needs_approval":
+            p["allowlist_pending"] = changes
+            con.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(p), jid))
+            j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    if status == "done" and j["workflow"] in QUIET_DONE:
+        con.execute("UPDATE jobs SET status='done', finished=?, summary=?, cost_usd=? WHERE id=?",
+                    (iso(), v.get("summary", ""), cost, jid))
+        con.commit()
+        log(f"job {jid} -> done (${cost:.2f})")
+        return
     if status == "waiting" and (j["attempts"] or 0) < 40:
         wake = now() + dt.timedelta(seconds=max(60, min(3600, v.get("recheck_in_s") or 300)))
         upd.update(status="sleeping", wake_at=iso(wake),

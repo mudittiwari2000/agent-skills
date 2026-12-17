@@ -1,7 +1,10 @@
 import json,subprocess,os,sys
 G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os").path.dirname(__file__),"..","hooks","guard.py")
-def run(tool,inp,allow="",job="7",plays=""):
-    env={**os.environ,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
+TBL="| Id | Name |\n| --- | --- |\n| C0PLAT | \\#plat |"
+import hashlib
+def bh(md): return hashlib.sha256("\n".join(l.rstrip() for l in md.strip().split("\n")).encode()).hexdigest()
+def run(tool,inp,allow="",job="7",plays="",blocks=""):
+    env={**os.environ,"BINOD_CANVAS_ID":"F0CTRL","BINOD_CANVAS_BLOCKS":blocks,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
     if not job: env.pop("BINOD_JOB")
     r=subprocess.run([sys.executable,G],input=json.dumps({"tool_name":tool,"tool_input":inp}),capture_output=True,text=True,env=env)
     return "DENY" if "deny" in r.stdout else "allow"
@@ -35,6 +38,12 @@ cases=[
  ("slack send off-list", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0SOMEDM","message":"🤖 _[auto-reply from Agent Binod]_ x"},"slack_send"),"DENY"),
  ("canvas update w/ send", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0X"},"slack_send"),"DENY"),
  ("canvas create w/ send", run("mcp__claude_ai_Slack__slack_create_canvas",{"title":"x"},"slack_send"),"DENY"),
+ ("canvas sync exact table", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0CTRL","sections":[{"edit_type":"replace","section_id":"s1","content":TBL+"\n"}]},"canvas_sync",blocks=bh(TBL)),"allow"),
+ ("canvas sync altered table", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0CTRL","sections":[{"edit_type":"replace","section_id":"s1","content":TBL+"\n| D0X | x |"}]},"canvas_sync",blocks=bh(TBL)),"DENY"),
+ ("canvas sync other canvas", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0OTHER","sections":[{"edit_type":"replace","section_id":"s1","content":TBL}]},"canvas_sync",blocks=bh(TBL)),"DENY"),
+ ("canvas sync delete", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0CTRL","sections":[{"edit_type":"delete","section_id":"s1"}]},"canvas_sync",blocks=bh(TBL)),"DENY"),
+ ("canvas sync append", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0CTRL","sections":[{"edit_type":"append","section_id":"s1","content":TBL}]},"canvas_sync",blocks=bh(TBL)),"DENY"),
+ ("canvas edit w/o canvas_sync", run("mcp__claude_ai_Slack__slack_update_canvas",{"canvas_id":"F0CTRL","sections":[{"edit_type":"replace","section_id":"s1","content":TBL}]},"slack_send",blocks=bh(TBL)),"DENY"),
  ("robot reaction w/ send", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"robot_face"},"slack_send"),"allow"),
  ("robot reaction no perm", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"robot_face"},"slack_draft"),"DENY"),
  ("other emoji", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"thumbsup"},"slack_send"),"DENY"),

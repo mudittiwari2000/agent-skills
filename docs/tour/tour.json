@@ -519,7 +519,7 @@
           },
           {
             "title": "Slack canvas as the control dashboard, parsed deterministically",
-            "why": "Edit channels, people, autonomy and allowlists from a phone; bad lines are reported and the last good settings stay.",
+            "why": "Edit channels, people, autonomy and allowlists from a phone; bad lines are reported and the last good settings stay. Allowlists can also be changed by asking in the desk; Binod applies the change and copies it onto the canvas.",
             "done": true
           },
           {
