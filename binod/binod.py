@@ -1154,6 +1154,9 @@ def login_tick(con, prof) -> None:
                               f"say `login {name}` for a new one."],
                        links=[(f"Log in to {name}", urls[-1])])
                 LOGINS[name] = (proc, started, logf, True)
+        if proc.poll() is None and int(time.time() - started) % 60 < 15 and login_ok(prof, name):
+            proc.terminate()  # the owner logged in some other way (e.g. on the laptop)
+            proc.wait(timeout=10)
         if proc.poll() is None:
             if time.time() - started > 15 * 60:
                 proc.terminate(); log(f"login {name} timed out")
