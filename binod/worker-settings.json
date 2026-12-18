@@ -5,6 +5,12 @@
         "matcher": ".*",
         "hooks": [{"type": "command", "command": "python3 \"$BINOD_HOOKS/guard.py\"", "timeout": 10}]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "mcp__claude_ai_Slack__slack_(send_message|send_message_draft|schedule_message)",
+        "hooks": [{"type": "command", "command": "python3 \"$BINOD_HOOKS/guard.py\" --post", "timeout": 10}]
+      }
     ]
   }
 }

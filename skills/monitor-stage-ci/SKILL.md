@@ -295,6 +295,14 @@ creates a **draft** in the QA channel, posts the alert with an "Open channel,
 draft ready" button, and the user edits and sends it themselves. Nothing is
 sent for them.
 
+**Check first that it isn't already out.** Before drafting or sending, read the
+QA channel's last day (`slack_read_channel`) and look for a testing request for
+this story, MR or tag from the user or an agent, including one sent from an
+earlier draft. If it's there, don't post another; report "already sent by
+<who> at <time>" with its link. Do the same when another run or agent is
+following the same change (18 December 2026: two runs on one release sent the
+request twice).
+
 What this skill gives `agent-alerts`:
 
 - **Text:** the overlay's template. Without one: a channel-wide mention,

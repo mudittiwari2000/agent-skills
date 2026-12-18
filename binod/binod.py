@@ -44,6 +44,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -101,6 +102,13 @@ def save_config(cfg: dict) -> None:
 
 
 # ───────────────────────── state db ─────────────────────────
+
+def sqlite_ro() -> sqlite3.Connection:
+    """A plain reader on the queue, for helpers that aren't handed the watcher's connection."""
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    return con
+
 
 def db() -> sqlite3.Connection:
     STATE.mkdir(parents=True, exist_ok=True)
@@ -384,7 +392,9 @@ def gitlab_tick(con, prof, cfg) -> int:
         pd = ev.get("push_data") or {}
         if pd.get("ref_type") == "tag" and pd.get("action") == "created":
             proj = ev.get("project_id")
-            events.append(("monitor-stage-ci", f"{pd['ref']}", f"tag:{proj}:{pd['ref']}", {"project_id": proj}))
+            key = f"tag:{proj}:{pd['ref']}"
+            events.append(("monitor-stage-ci", f"{pd['ref']}", key,
+                           {"project_id": proj, **({} if seeding or seen(con, key) else tag_mr(proj, pd["ref"]))}))
 
     if seeding:
         for _, _, key, _ in events:
@@ -398,6 +408,49 @@ def gitlab_tick(con, prof, cfg) -> int:
             n += 1
     meta_set(con, "last_gitlab", iso())
     return n
+
+
+def tag_mr(proj, ref) -> dict:
+    """The MR a release tag was cut from (tag commit -> its merge request), so a stage job and the
+    dev job for the same change know about each other (jobs 87/88, 18 Dec 2026)."""
+    try:
+        sha = (glab(f"projects/{proj}/repository/tags/{urllib.parse.quote(ref, safe='')}") or {}).get("commit", {}).get("id")
+        mrs = glab(f"projects/{proj}/repository/commits/{sha}/merge_requests") if sha else []
+        if mrs:
+            return {"mr_url": mrs[0]["web_url"], "title": mrs[0].get("title", "")}
+    except Exception as e:  # noqa: BLE001
+        log(f"tag {ref}: no MR found ({e})")
+    return {}
+
+
+JIRA_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d{2,}\b")
+
+
+def change_keys(j) -> set:
+    """What a job is about: MR URLs and Jira keys from its target, payload and title."""
+    p = json.loads(j["payload"] or "{}")
+    keys = {x for x in (j["target"], p.get("mr_url")) if x and "/-/merge_requests/" in str(x)}
+    keys |= set(JIRA_RE.findall(" ".join(str(x) for x in (j["target"], p.get("title"), p.get("text")) if x)))
+    return keys
+
+
+def related_jobs(con, j) -> list:
+    """Other unfinished jobs about the same MR or ticket."""
+    mine = change_keys(j)
+    if not mine:
+        return []
+    rows = con.execute("SELECT * FROM jobs WHERE id<>? AND status IN ('queued','running','sleeping','awaiting_approval')",
+                       (j["id"],)).fetchall()
+    return [r for r in rows if change_keys(r) & mine]
+
+
+def related_note(rel) -> str:
+    if not rel:
+        return ""
+    lines = "\n".join(f"- #{r['id']} {r['workflow']} · {short(r['target'])} ({r['status']})" for r in rel)
+    return ("\nOther Binod jobs are working on the same MR or ticket right now:\n" + lines +
+            "\nDon't repeat what they cover (a stage watch, a testing or review request, a push to the branch). "
+            "If the owner asks you for something one of them is doing, say that job has it and leave it there.\n")
 
 
 # ───────────────────────── Slack / Jira / dashboard scan ─────────────────────────
@@ -802,8 +855,11 @@ def follow_up(con, prof, jid: int, text: str) -> bool:
         notify(prof, "ok", f"#{jid} is waiting for your {', '.join(waiting_login)} login; I'll pass your message on after it"
                if waiting_login else f"#{jid} is working; I'll pass your message on when this run ends")
         return True
+    rel = related_jobs(con, j)
     con.execute("UPDATE jobs SET status='queued', finished=NULL, prompt=? WHERE id=?", (msg, jid)); con.commit()
-    notify(prof, "ok", f"Passed to #{jid}; it carries on from where it was")
+    notify(prof, "ok", f"Passed to #{jid}; it carries on from where it was",
+           lines=[f"Also on this change: " + ", ".join(f"#{r['id']} {r['workflow']}" for r in rel) +
+                  ". I've told it not to repeat their work."] if rel else [])
     return True
 
 
@@ -959,6 +1015,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     if wf.get("autonomy") == "approve" and not j["prompt"]:
         system += ("\nThis workflow is set to 'approve': do all the preparation, then finish with needs_approval "
                    "before any push, post or send.\n")
+    system += related_note(related_jobs(sqlite_ro(), j))
     resume = j["session_id"] if j["prompt"] else None
     prompt = j["prompt"] or build_prompt(cfg, j)
     sid = j["session_id"] or str(uuid.uuid4())
@@ -973,6 +1030,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
            "BINOD_PLAY_JOBS": ",".join(str(x) for x in json.loads(j["payload"] or "{}").get("play_jobs") or []),
            "BINOD_SEND_ALLOW": ",".join([c["id"] for c in cfg.get("binod_send", []) if c.get("id")]
                                         + (json.loads(j["payload"] or "{}").get("send_grant") or [])),
+           "BINOD_SEND_GRANT": ",".join(json.loads(j["payload"] or "{}").get("send_grant") or []),
            "BINOD_CANVAS_ID": prof.get("control_canvas_id") or "",
            "BINOD_CANVAS_BLOCKS": ",".join(json.loads(j["payload"] or "{}").get("canvas_blocks") or [])}
     return cmd, env, sid

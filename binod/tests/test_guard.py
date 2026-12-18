@@ -3,10 +3,14 @@ G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os"
 TBL="| Id | Name |\n| --- | --- |\n| C0PLAT | \\#plat |"
 import hashlib
 def bh(md): return hashlib.sha256("\n".join(l.rstrip() for l in md.strip().split("\n")).encode()).hexdigest()
-def run(tool,inp,allow="",job="7",plays="",blocks=""):
+def run(tool,inp,allow="",job="7",plays="",blocks="",state=None,transcript=None,grant="",post=False):
     env={**os.environ,"BINOD_CANVAS_ID":"F0CTRL","BINOD_CANVAS_BLOCKS":blocks,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
     if not job: env.pop("BINOD_JOB")
-    r=subprocess.run([sys.executable,G],input=json.dumps({"tool_name":tool,"tool_input":inp}),capture_output=True,text=True,env=env)
+    if state: env["BINOD_STATE"]=state
+    if grant: env["BINOD_SEND_GRANT"]=grant
+    ev={"tool_name":tool,"tool_input":inp}
+    if transcript: ev["transcript_path"]=transcript
+    r=subprocess.run([sys.executable,G]+(["--post"] if post else []),input=json.dumps(ev),capture_output=True,text=True,env=env)
     return "DENY" if "deny" in r.stdout else "allow"
 cases=[
  ("no job = noop", run("Bash",{"command":"git tag v1 && git push --tags"},job=None),"allow"),
@@ -74,6 +78,32 @@ cases=[
  ("job writes dash config", run("mcp__claude-artifacts__db_write",{"slug":"dash123","ops":[{"op":"set","path":"config/main"}]},"artifact_write"),"DENY"),
  ("read file", run("Read",{"file_path":"/x"}),"allow"),
 ]
+# Send-once ledger and read-before-post (18 Dec 2026: a testing request went out twice).
+import tempfile,datetime as _dt
+st=tempfile.mkdtemp(); os.makedirs(st+"/logs")
+tr=os.path.join(st,"t.jsonl")
+def say(lines):
+    open(tr,"w").write("\n".join(json.dumps(l) for l in lines)+"\n")
+nowz=_dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00","Z")
+oldz=(_dt.datetime.now(_dt.timezone.utc)-_dt.timedelta(hours=2)).isoformat().replace("+00:00","Z")
+readC=lambda ts:{"timestamp":ts,"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__claude_ai_Slack__slack_read_channel","input":{"channel_id":"C0PLAT"}}]}}
+D="🤖 _[auto-reply from Agent Binod]_ "
+TR="<!here> Moved PROJ-1234 to testing. It's on stage (app-web-v1.2.3)."
+S="mcp__claude_ai_Slack__slack_send_message"; DR="mcp__claude_ai_Slack__slack_send_message_draft"
+say([]); cases.append(("send without reading the channel", run(S,{"channel_id":"C0PLAT","message":D+TR},"slack_send",state=st,transcript=tr),"DENY"))
+say([readC(oldz)]); cases.append(("read too long ago", run(S,{"channel_id":"C0PLAT","message":D+TR},"slack_send",state=st,transcript=tr),"DENY"))
+say([readC(nowz)]); cases.append(("read, nothing posted yet", run(S,{"channel_id":"C0PLAT","message":D+TR},"slack_send",state=st,transcript=tr),"allow"))
+run(DR,{"channel_id":"C0PLAT","message":TR},job="87",state=st,post=True)  # job 87 leaves a draft; the owner sends it
+cases.append(("another job re-sends after a draft", run(S,{"channel_id":"C0PLAT","message":D+"<!here> PROJ-1234 is on stage"},"slack_send",job="88",state=st,transcript=tr),"DENY"))
+cases.append(("same via the tag only", run(S,{"channel_id":"C0PLAT","message":D+"app-web-v1.2.3 on stage"},"slack_send",job="88",state=st,transcript=tr),"DENY"))
+cases.append(("drafting again is fine", run(DR,{"channel_id":"C0PLAT","message":TR},job="88",state=st),"allow"))
+cases.append(("a thread reply is fine", run(S,{"channel_id":"C0PLAT","thread_ts":"1.2","message":D+"PROJ-1234 fixed"},"slack_send",job="88",state=st,transcript=tr),"allow"))
+cases.append(("a different ticket is fine", run(S,{"channel_id":"C0PLAT","message":D+"PROJ-5678 on stage"},"slack_send",job="88",state=st,transcript=tr),"allow"))
+cases.append(("owner's approve N overrides", run(S,{"channel_id":"C0PLAT","message":D+TR},"slack_send",job="87",state=st,transcript=tr,grant="C0PLAT"),"allow"))
+run(S,{"channel_id":"C0PLAT","message":D+TR},"slack_send",job="87",state=st,post=True)
+cases.append(("no draft of an already-sent post", run(DR,{"channel_id":"C0PLAT","message":TR},job="89",state=st),"DENY"))
+cases.append(("other conversation unaffected", run(DR,{"channel_id":"C0OTHER","message":TR},job="89",state=st),"allow"))
+cases.append(("ledger written", str(sum(1 for _ in open(st+"/posts.jsonl"))),"2"))
 bad=[c for c in cases if c[1]!=c[2]]
 for c in cases: print(("OK  " if c[1]==c[2] else "FAIL"), c[0], c[1])
 print(len(cases)-len(bad),"/",len(cases))

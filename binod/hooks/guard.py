@@ -24,6 +24,15 @@ pushing tags, pushing to protected branches, asking the user a question (no
 one is there), scheduling cron jobs, editing Binod's own config, hooks or the
 Slack allowlist, and writing the dashboard's config.
 
+Top-level Slack posts are made once (18 Dec 2026, a testing request went out twice):
+a post naming a ticket, MR or release tag is refused when any Binod job already sent
+or drafted a top-level message about it in that conversation in the last 24 hours
+(the owner may have sent the draft), and a send needs a read of the conversation in
+this session first, so the job sees what people already posted by hand. The owner's
+`approve N` for that conversation (BINOD_SEND_GRANT) overrides both. Successful sends
+and drafts are written to $BINOD_STATE/posts.jsonl by this script run as a
+PostToolUse hook (`guard.py --post`).
+
 Anything posted without the user reading it first (gitlab notes and replies,
 Slack messages, Jira comments) must carry the disclosure marker
 (BINOD_DISCLOSURE_MARKER, default "Agent Binod"). The mr-review posting scripts
@@ -182,10 +191,121 @@ def check_ci(c):
                    "Finish needs_approval with the exact job in play_jobs.")
 
 
+# ── post ledger: one top-level post per ticket / MR / tag per conversation ──
+REF_RES = [
+    (re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d{2,})\b"), "{}"),                 # Jira key
+    (re.compile(r"merge_requests/(\d+)"), "!{}"),                             # MR link
+    (re.compile(r"(?<![\w&!])!(\d{3,})\b"), "!{}"),                           # !10248
+    (re.compile(r"\b([A-Za-z][\w.-]*-v\d+\.\d+\.\d+)\b"), "{}"),          # release tag
+]
+LEDGER_HOURS = 24
+READ_MINUTES = 30
+
+
+def post_refs(text):
+    refs = set()
+    for rx, fmt in REF_RES:
+        refs |= {fmt.format(m) for m in rx.findall(text or "")}
+    return sorted(refs)
+
+
+def ledger_path():
+    state = os.environ.get("BINOD_STATE")
+    return Path(state) / "posts.jsonl" if state else None
+
+
+def ledger_entries(dest, refs):
+    p = ledger_path()
+    if not p or not p.exists() or not refs:
+        return []
+    from datetime import datetime, timedelta, timezone
+    cut = datetime.now(timezone.utc) - timedelta(hours=LEDGER_HOURS)
+    out = []
+    for line in p.read_text(errors="ignore").splitlines():
+        try:
+            e = json.loads(line)
+            if e.get("channel") == dest and not e.get("thread_ts") and set(e.get("refs") or []) & set(refs) \
+                    and datetime.fromisoformat(e["at"]) >= cut:
+                out.append(e)
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+def read_recently(transcript, dest):
+    """True when this session read the conversation (slack_read_channel / _thread, or a search
+    scoped to it) in the last READ_MINUTES."""
+    try:
+        from datetime import datetime, timedelta, timezone
+        cut = datetime.now(timezone.utc) - timedelta(minutes=READ_MINUTES)
+        lines = Path(transcript).read_text(errors="ignore").splitlines()
+    except Exception:  # noqa: BLE001
+        return False
+    for line in reversed(lines):
+        if '"tool_use"' not in line or dest not in line:
+            continue
+        try:
+            e = json.loads(line)
+            if datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")) < cut:
+                return False
+            for c in e.get("message", {}).get("content") or []:
+                if c.get("type") == "tool_use" and re.search(r"slack_(read_channel|read_thread|search)", c.get("name", "")) \
+                        and dest in json.dumps(c.get("input")):
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def check_once(tool, inp, transcript):
+    if inp.get("thread_ts"):
+        return  # thread replies (review rounds, answers) legitimately repeat
+    dest = str(inp.get("channel_id") or inp.get("channel") or "")
+    grant = set(filter(None, os.environ.get("BINOD_SEND_GRANT", "").split(",")))
+    if dest in grant:
+        return  # the owner approved this send for this job
+    refs = post_refs(inp.get("message") or inp.get("text") or "")
+    prior = ledger_entries(dest, refs)
+    if tool == "slack_send_message_draft":
+        prior = [e for e in prior if e.get("kind") == "send"]  # replacing a draft is fine; re-drafting a sent post isn't
+    if prior:
+        e = prior[-1]
+        who = "sent" if e.get("kind") == "send" else "left a draft of (the owner may have sent it)"
+        decide(f"Job #{e.get('job')} ({e.get('workflow')}) already {who} a top-level message about "
+               f"{', '.join(sorted(set(e.get('refs') or []) & set(refs)))} in {dest} at {e.get('at')}. Don't post it again. "
+               "Read the conversation to see what went out; if something is genuinely still missing, finish needs_approval "
+               f"with \"Send in {dest}: <why>\" so the owner decides.")
+    if tool != "slack_send_message_draft" and transcript and not read_recently(transcript, dest):
+        decide(f"Before a top-level post in {dest}, read it (slack_read_channel, last day or so) to check the owner or "
+               "someone else hasn't already posted this (e.g. sent your draft by hand). If it's already there, don't post; "
+               "otherwise retry the send.")
+
+
+def record_post(ev):
+    """PostToolUse: remember successful Slack sends and drafts."""
+    name, inp = ev.get("tool_name", ""), ev.get("tool_input") or {}
+    tool = name.rsplit("__", 1)[-1]
+    if not name.startswith("mcp__claude_ai_Slack__") or tool not in ("slack_send_message", "slack_send_message_draft",
+                                                                       "slack_schedule_message"):
+        return
+    p = ledger_path()
+    if not p:
+        return
+    from datetime import datetime, timezone
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f:
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "job": JOB,
+                            "workflow": os.environ.get("BINOD_WORKFLOW"),
+                            "kind": "draft" if tool.endswith("_draft") else "send",
+                            "channel": str(inp.get("channel_id") or inp.get("channel") or ""),
+                            "thread_ts": inp.get("thread_ts") or None,
+                            "refs": post_refs(inp.get("message") or inp.get("text") or "")}) + "\n")
+
+
 JIRA_READ = re.compile(r"__(get_|list_|search_|download_|validate_|health_check|qrspi_list|qrspi_download)")
 
 
-def check_tool(name, inp):
+def check_tool(name, inp, transcript=None):
     blob = json.dumps(inp)
     if name == "AskUserQuestion":
         decide("No one is at the terminal. Finish with status needs_approval and put your question in approval_ask.")
@@ -221,6 +341,7 @@ def check_tool(name, inp):
     if name.startswith("mcp__claude_ai_Slack__"):
         tool = name.rsplit("__", 1)[1]
         if tool == "slack_send_message_draft":
+            check_once(tool, inp, None)
             return  # unsent drafts are allowed in every job, to any conversation (user, 17 Dec 2026)
         elif tool in ("slack_send_message", "slack_schedule_message"):
             need("slack_send", "A Slack message")
@@ -230,6 +351,7 @@ def check_tool(name, inp):
                 decide(f"Binod may send only in its own reply list ({', '.join(sorted(send_ok)) or 'empty'}); "
                        f"'{dest}' is not on it. Leave an unsent draft instead, or finish needs_approval.")
             need_disclosure(inp.get("message") or inp.get("text") or blob, "A Slack message")
+            check_once(tool, inp, transcript)
         elif tool == "slack_update_canvas" and "canvas_sync" in ALLOW:
             check_canvas_sync(inp)
         elif re.search(r"(create_canvas|update_canvas)", tool):
@@ -271,13 +393,19 @@ def main():
         ev = json.load(sys.stdin)
     except Exception:  # noqa: BLE001
         decide("guard could not read the tool call (fail closed)")
+    if "--post" in sys.argv:
+        try:
+            record_post(ev)
+        except Exception:  # noqa: BLE001
+            pass
+        sys.exit(0)
     name, inp = ev.get("tool_name", ""), ev.get("tool_input") or {}
     global TOOL_NAME
     TOOL_NAME = name
     if name == "Bash":
         check_bash(inp.get("command", ""))
     else:
-        check_tool(name, inp)
+        check_tool(name, inp, ev.get("transcript_path"))
     decide()
 
 
