@@ -1203,6 +1203,23 @@ def login_tick(con, prof) -> None:
             notify(prof, "failed", f"The {name} login didn't finish", lines=[out.strip()[-300:], f"Say `login {name}` to retry."])
 
 
+def login_watch(con, prof, cfg) -> None:
+    """Renew logins before a job needs them: in work hours, when a login has lapsed, send the phone link
+    (at most every 2 h per login), so jobs don't block first and wait for it."""
+    if not in_work_hours(cfg):
+        return
+    for name, spec in (prof.get("logins") or {}).items():
+        if not spec.get("watch", True) or (name in LOGINS and LOGINS[name][0].poll() is None):
+            continue
+        last = meta_get(con, f"login-nudge-{name}")
+        if last and (now() - dt.datetime.fromisoformat(last)).total_seconds() < 2 * 3600:
+            continue
+        if not login_ok(prof, name):
+            meta_set(con, f"login-nudge-{name}", iso())
+            log(f"login {name} lapsed; sending the link before a job needs it")
+            start_login(con, prof, name)
+
+
 def resume_after_login(con, prof, name: str) -> None:
     rows = con.execute("SELECT id, payload FROM jobs WHERE status='blocked' AND session_id IS NOT NULL").fetchall()
     ids = []
@@ -1322,7 +1339,7 @@ def watch() -> None:
     for n in sorted(pending & set(prof.get("logins") or {})):
         start_login(con, prof, n)
     notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
-    next_gl = next_scan = next_auth = 0.0
+    next_gl = next_scan = next_auth = next_login = 0.0
     while True:
         cfg = load_config()
         t = time.time()
@@ -1337,6 +1354,8 @@ def watch() -> None:
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
                 next_scan = t + gap * 60
             due_reminders(con, prof)
+            if t >= next_login:
+                login_watch(con, prof, cfg); next_login = t + 30 * 60
             login_tick(con, prof)
             flush_notify_backlog(prof)
             dispatch(con, prof, load_config())
