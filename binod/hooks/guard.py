@@ -49,8 +49,26 @@ SELF_PATHS = [p for p in os.environ.get("BINOD_SELF_PATHS", "").split(":") if p]
 ]
 
 
+TOOL_NAME = ""
+
+
+def log_denial(reason):
+    """Every refusal goes to logs/denials.jsonl, so the job's failure card can show exactly what was refused."""
+    try:
+        state = os.environ.get("BINOD_STATE")
+        if state and JOB:
+            from datetime import datetime, timezone
+            with open(os.path.join(state, "logs", "denials.jsonl"), "a") as f:
+                f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "job": JOB,
+                                    "workflow": os.environ.get("BINOD_WORKFLOW"), "tool": TOOL_NAME,
+                                    "reason": reason[:400]}) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def decide(reason=None):
     if reason:
+        log_denial(reason)
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
             "permissionDecisionReason": f"[Binod guard] {reason}"}}))
@@ -254,6 +272,8 @@ def main():
     except Exception:  # noqa: BLE001
         decide("guard could not read the tool call (fail closed)")
     name, inp = ev.get("tool_name", ""), ev.get("tool_input") or {}
+    global TOOL_NAME
+    TOOL_NAME = name
     if name == "Bash":
         check_bash(inp.get("command", ""))
     else:

@@ -48,6 +48,9 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import failures as fl  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 STATE = Path(os.environ.get("BINOD_STATE", Path.home() / ".local/state/binod"))
@@ -118,6 +121,7 @@ def db() -> sqlite3.Connection:
         );
         """
     )
+    fl.init(con)
     return con
 
 
@@ -697,7 +701,7 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|why|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
 JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
@@ -736,6 +740,18 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
                          ". Continue where you left off. Same rules; finish with a verdict.", jid)).rowcount
         con.commit()
         notify(prof, "ok" if n else "blocked", f"#{jid} resumed" if n else f"#{jid} isn't blocked or failed")
+    elif verb == "why" and num:
+        jid = int(num.group(1))
+        card = fl.latest(con, jid)
+        j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        if not j:
+            notify(prof, "blocked", f"No job #{jid}")
+        elif card:
+            notify(prof, "waiting", f"Why #{jid} {j['workflow']} · {short(j['target'])} is {j['status']}", lines=fl.lines(dict(card)))
+        else:
+            sig = fl.signals(STATE, j, [])
+            notify(prof, "ok", f"#{jid} {j['workflow']} is {j['status']}: no failure recorded",
+                   lines=[(j["summary"] or "")[:600]] + [f"Signal: {fl.LABEL[c]}: `{e[:200]}`" for c, e in sig[:3]])
     elif verb == "login":
         names = [rest.split()[0]] if rest else list(prof.get("logins") or {})
         for n in names:
@@ -861,6 +877,7 @@ WORKER_SCHEMA = {
                                   "op": {"enum": ["add", "remove"]},
                                   "list": {"enum": ["reply_in", "always", "drafts", "people_allow", "people_deny"]},
                                   "id": {"type": "string"}, "name": {"type": "string"}, "reason": {"type": "string"}}}},
+        "failure": fl.schema(),
         "needs_login": {"type": "array", "items": {"type": "string"},
                         "description": "with blocked: the expired logins that stopped you, by name (e.g. aws); Binod gets the owner logged in and resumes you"},
         "play_jobs": {"type": "array", "description": "with needs_approval: the manual CI jobs to play on approval",
@@ -972,6 +989,9 @@ def project_of(target: str) -> str:
 RUNNING: dict[int, tuple[subprocess.Popen, float, Path]] = {}
 
 
+KILLED: dict = {}  # job id -> why the watcher killed it (for its failure card)
+
+
 def dispatch(con, prof, cfg) -> None:
     # finish
     for jid, (proc, started, logf) in list(RUNNING.items()):
@@ -979,6 +999,7 @@ def dispatch(con, prof, cfg) -> None:
         if proc.poll() is None:
             if time.time() - started > timeout:
                 proc.kill(); log(f"job {jid} killed after {timeout}s")
+                KILLED[jid] = f"killed after {timeout // 60} min (the workflow's timeout)"
             continue
         del RUNNING[jid]
         finish(con, prof, jid, logf)
@@ -1038,13 +1059,23 @@ def finish(con, prof, jid, logf: Path) -> None:
         try:
             v = json.loads(re.search(r"\{.*\}", data.get("result", ""), re.S).group(0))
         except Exception:  # noqa: BLE001
-            v = {"status": "failed", "summary": f"No verdict; see {logf.name}"}
+            err = logf.with_suffix(".err")
+            tail = " ".join((err.read_text(errors="replace") if err.exists() else "").split())[-200:]
+            v = {"status": "failed", "summary": f"No verdict; see {logf.name}",
+                 "no_verdict": f"no verdict (exit output: {tail or 'empty'})"}
     cost = (j["cost_usd"] or 0) + (data.get("total_cost_usd") or 0)
     status = v.get("status", "failed")
     links = [(l.get("label", "link"), l["url"]) for l in v.get("links") or [] if str(l.get("url", "")).startswith("https://")]
     upd = dict(summary=v.get("summary", ""), cost_usd=cost, turns=(j["turns"] or 0) + (data.get("num_turns") or 0),
                links=json.dumps(links), approval_ask=v.get("approval_ask"))
     head = f"#{jid} {j['workflow']} · {short(j['target'])}"
+    facts = [x for x in (KILLED.pop(jid, None), v.get("no_verdict")) if x]
+    try:
+        card = fl.build(con, STATE, j, {**v, "status": status}, facts)
+    except Exception as e:  # noqa: BLE001
+        card = None
+        log(f"failure card for job {jid} failed: {e!r}")
+    card_lines = fl.lines(card) if card else []
     fups = json.loads(j["payload"] or "{}").get("followups") or []
     if fups and status in ("done", "blocked", "failed", "waiting"):
         p = json.loads(j["payload"] or "{}"); p["followups"] = []
@@ -1085,7 +1116,7 @@ def finish(con, prof, jid, logf: Path) -> None:
         upd.update(status="awaiting_approval", payload=json.dumps(p))
         verb = "play" if plays else "approve"
         notify(prof, "waiting", f"{head}: needs your OK",
-               lines=[v.get("summary", ""), f"*On approval:* {v.get('approval_ask') or '?'}"] +
+               lines=[v.get("summary", "")] + card_lines + [f"*On approval:* {v.get('approval_ask') or '?'}"] +
                      [f"Job to play: {x.get('name', '')} ({x.get('project', '')}) #{x['id']}" for x in plays] +
                      [f"Reply `{verb} {jid}` or `reject {jid}` here."],
                links=links + [(f"job {x['id']}", x["url"]) for x in plays if str(x.get("url", "")).startswith("https://")])
@@ -1097,7 +1128,7 @@ def finish(con, prof, jid, logf: Path) -> None:
             p["needs_login"] = logins
             upd["payload"] = json.dumps(p)
         notify(prof, {"done": "ok", "blocked": "blocked"}.get(status, "failed"), f"{head}: {status}",
-               lines=[v.get("summary", "")] + ([f"Waiting on your {', '.join(logins)} login: a login link follows; "
+               lines=[v.get("summary", "")] + card_lines + ([f"Waiting on your {', '.join(logins)} login: a login link follows; "
                                                  f"the job resumes by itself once you've logged in."] if logins else []),
                links=links)
         for n in logins:
