@@ -778,11 +778,13 @@ def follow_up(con, prof, jid: int, text: str) -> bool:
     msg = (f"The owner wrote in the agent desk about this job: \"{text}\"\n"
            "Answer it and act on it, continuing the whole workflow from where you are. Permissions are unchanged: "
            "if it needs one you don't have, finish needs_approval. Same rules; finish with a verdict.")
-    if j["status"] in ("running", "queued"):
+    waiting_login = j["status"] == "blocked" and (json.loads(j["payload"] or "{}").get("needs_login") or [])
+    if j["status"] in ("running", "queued") or waiting_login:
         p = json.loads(j["payload"] or "{}")
         p.setdefault("followups", []).append(text)
         con.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(p), jid)); con.commit()
-        notify(prof, "ok", f"#{jid} is working; I'll pass your message on when this run ends")
+        notify(prof, "ok", f"#{jid} is waiting for your {', '.join(waiting_login)} login; I'll pass your message on after it"
+               if waiting_login else f"#{jid} is working; I'll pass your message on when this run ends")
         return True
     con.execute("UPDATE jobs SET status='queued', finished=NULL, prompt=? WHERE id=?", (msg, jid)); con.commit()
     notify(prof, "ok", f"Passed to #{jid}; it carries on from where it was")
@@ -1174,9 +1176,14 @@ def resume_after_login(con, prof, name: str) -> None:
         p = json.loads(r["payload"] or "{}")
         if name in (p.get("needs_login") or []):
             p["needs_login"] = [n for n in p["needs_login"] if n != name]
+            if p["needs_login"]:
+                continue  # still waiting on another login
+            fups, p["followups"] = p.get("followups") or [], []
             con.execute("UPDATE jobs SET status='queued', finished=NULL, payload=?, prompt=? WHERE id=?",
                         (json.dumps(p), f"The owner has logged in to {name} again. Continue the whole workflow from where "
-                                        "you stopped. Same rules; finish with a verdict.", r["id"]))
+                                        "you stopped. Same rules; finish with a verdict."
+                                        + ("\nThey also wrote in the agent desk meanwhile: " + " / ".join(f'"{x}"' for x in fups)
+                                           + "\nAct on that too." if fups else ""), r["id"]))
             ids.append(r["id"])
     con.commit()
     notify(prof, "ok", f"{name} login is valid" + (f": resuming {', '.join(f'#{i}' for i in ids)}" if ids else ""))
@@ -1194,6 +1201,28 @@ def auth_check(con, prof) -> None:
     days = (dt.date.fromisoformat(m.group(1)) - dt.date.today()).days
     if days <= 3:
         notify_once(con, prof, "auth-expiring", "waiting", f"Claude sign-in ends in {days} day(s): run `/login` on the laptop")
+
+
+def token_check(con, prof) -> None:
+    """Warn in the desk when a credential a workflow needs can't do its job: profile.token_checks =
+    [{name, cmd, need_scopes, purpose}], cmd prints GitLab-style JSON {scopes, expires_at} (job 78:
+    the GitLab MCP token had no api scope, so MR creation failed in every worker)."""
+    for t in prof.get("token_checks") or []:
+        try:
+            d = json.loads(subprocess.run(t["cmd"], capture_output=True, text=True, timeout=60).stdout or "{}")
+        except Exception:  # noqa: BLE001
+            d = {}
+        missing = sorted(set(t.get("need_scopes", [])) - set(d.get("scopes") or []))
+        exp = d.get("expires_at") or ""
+        days = (dt.date.fromisoformat(exp) - dt.date.today()).days if exp else None
+        if not d.get("scopes"):
+            notify_once(con, prof, f"token-{t['name']}-bad", "failed", f"{t['name']} token is invalid or unreadable ({t.get('purpose', '')})")
+        elif missing:
+            notify_once(con, prof, f"token-{t['name']}-scope", "waiting",
+                        f"{t['name']} token lacks {', '.join(missing)}: {t.get('purpose', '')}. Workers fall back to the CLI; "
+                        "give the token those scopes to stop the detour.")
+        elif days is not None and days <= 14:
+            notify_once(con, prof, f"token-{t['name']}-exp-{exp}", "waiting", f"{t['name']} token expires {exp} ({days} days)")
 
 
 def due_reminders(con, prof) -> None:
@@ -1266,7 +1295,7 @@ def watch() -> None:
         HEARTBEAT.write_text(iso())
         try:
             if t >= next_auth:
-                auth_check(con, prof); next_auth = t + 6 * 3600
+                auth_check(con, prof); token_check(con, prof); next_auth = t + 6 * 3600
             if t >= next_gl and not cfg.get("paused"):
                 gitlab_tick(con, prof, cfg); next_gl = t + cfg.get("gitlab_interval_min", 3) * 60
             if t >= next_scan:
