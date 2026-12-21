@@ -309,6 +309,9 @@ def check_tool(name, inp, transcript=None):
     blob = json.dumps(inp)
     if name == "AskUserQuestion":
         decide("No one is at the terminal. Finish with status needs_approval and put your question in approval_ask.")
+    if name == "Agent" and "fable" in str(inp.get("model", "")).lower():
+        decide("Binod runs only on the plan's included usage, and fable in a headless run bills usage credits. "
+               "Use opus, sonnet or haiku for the subagent.")
     if name in ("CronCreate", "ScheduleWakeup", "RemoteTrigger", "EnterPlanMode"):
         decide("Headless job: don't schedule. Finish with status waiting and recheck_in_s; Binod resumes this session.")
     if name in ("Write", "Edit", "NotebookEdit"):

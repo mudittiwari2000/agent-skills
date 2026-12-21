@@ -51,6 +51,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import failures as fl  # noqa: E402
+import usage as us  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -471,6 +472,59 @@ SCAN_SCHEMA = {
 }
 
 
+def usage_gate(con, prof, cfg):
+    """(state, reason, until) from the newest plan-usage reading; tells the desk when it changes."""
+    st, why, until = us.verdict(us.current(STATE), cfg.get("usage_hold_at", 0.90), cfg.get("usage_stop_at", 0.97))
+    prev = meta_get(con, "usage_state", "ok")
+    if st != prev:
+        meta_set(con, "usage_state", st)
+        when = dt.datetime.fromtimestamp(until, ZoneInfo(cfg.get("work_hours", {}).get("tz", "UTC"))).strftime("%a %H:%M") if until else "the reset"
+        if st == "ok":
+            notify(prof, "ok", "Plan usage is back under the limit; Binod carries on")
+        elif st == "hold":
+            notify(prof, "waiting", f"Binod is holding new jobs: {why}",
+                   lines=[f"Running jobs finish; queued ones wait until {when}. Extra usage is left for your own sessions."])
+        else:
+            notify(prof, "blocked", f"Binod has stopped: {why}",
+                   lines=[f"Running jobs were paused and resume by themselves after {when}; scans stop too, and desk "
+                          "messages are picked up then. Binod never uses extra usage."])
+    return st, why, until
+
+
+def read_stream(jid, logf: Path) -> None:
+    """Record rate-limit events a running worker has written since the last look."""
+    off = STREAM_OFFSETS.get(jid, 0)
+    try:
+        with open(logf, errors="ignore") as f:
+            f.seek(off)
+            chunk = f.read()
+    except OSError:
+        return
+    nl = chunk.rfind("\n")
+    if nl < 0:
+        return
+    STREAM_OFFSETS[jid] = off + len(chunk[:nl + 1].encode())
+    us.record_lines(STATE, chunk[:nl + 1])
+
+
+def stream_result(text: str) -> dict:
+    """The final result object from stream-json output (or plain json output, for old logs)."""
+    for line in reversed(text.splitlines()):
+        if '"type":"result"' in line.replace(" ", ""):
+            try:
+                return json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+    try:
+        return json.loads(text[text.index("{"):])
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+STREAM_OFFSETS: dict = {}
+USAGE_STOPPED: dict = {}  # job id -> epoch to resume at, for workers stopped at the plan limit
+
+
 def status_snapshot(con, cfg) -> dict:
     rows = con.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 25").fetchall()
     today = dt.date.today().isoformat()
@@ -481,6 +535,7 @@ def status_snapshot(con, cfg) -> dict:
                    "last_gitlab": meta_get(con, "last_gitlab"), "last_scan": meta_get(con, "last_scan"),
                    "auth_ends": meta_get(con, "auth_ends")},
         "spent_today_usd": round(spent, 2),
+        "plan_usage": us.describe(us.current(STATE)),
         "jobs": [{"id": r["id"], "workflow": r["workflow"], "target": r["target"], "status": r["status"],
                   "created": r["created"], "summary": (r["summary"] or "")[:600],
                   "approval_ask": r["approval_ask"], "cost_usd": round(r["cost_usd"] or 0, 2)} for r in rows],
@@ -488,6 +543,8 @@ def status_snapshot(con, cfg) -> dict:
 
 
 def scan(con, prof, cfg) -> None:
+    if usage_gate(con, prof, cfg)[0] == "stop":
+        return  # even a small Haiku scan would be extra usage past the limit
     last = meta_get(con, "last_scan_epoch") or (time.time() - 30 * 60)
     oldest = f"{last - 90:.6f}"  # overlap; dedup by channel:ts
     scan_n = (meta_get(con, "scan_count") or 0) + 1
@@ -819,7 +876,7 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         meta_set(con, "canvas_sync_hold", None); notify(prof, "ok", "Canvas hold cleared: the canvas wins from the next scan.")
     elif verb == "status":
         s = status_snapshot(con, load_config())
-        lines = [f"mode {s['mode']} · paused {s['paused']} · spent today ${s['spent_today_usd']}"]
+        lines = [f"mode {s['mode']} · paused {s['paused']} · plan usage {s['plan_usage']}"]
         lines += [f"#{j['id']} {j['workflow']} {short(j['target'])}: {j['status']}" for j in s["jobs"][:10]]
         notify(prof, "ok", "Binod status", lines=lines)
     elif verb == "ship" and key:
@@ -960,7 +1017,7 @@ def build_prompt(cfg, j) -> str:
 def run_claude(prompt, *, model, schema, allowed=None, permission_mode="bypassPermissions", name=None,
                session_id=None, resume=None, job_env=None, timeout=3600, log_name="job", system=None):
     prof = load_profile()
-    cmd = [prof.get("claude_bin", "claude"), "-p", prompt, "--model", model, "--output-format", "json",
+    cmd = [prof.get("claude_bin", "claude"), "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
            "--json-schema", json.dumps(schema), "--permission-mode", permission_mode,
            "--permission-prompts", "none", "--settings", str(HERE / "worker-settings.json")]
     if allowed:
@@ -982,9 +1039,9 @@ def run_claude(prompt, *, model, schema, allowed=None, permission_mode="bypassPe
         log(f"{log_name}: timeout after {timeout}s")
         return None
     logf.write_text(r.stdout + ("\n--- stderr ---\n" + r.stderr if r.stderr else ""))
-    try:
-        data = json.loads(r.stdout)
-    except json.JSONDecodeError:
+    us.record_lines(STATE, r.stdout)
+    data = stream_result(r.stdout)
+    if not data:
         log(f"{log_name}: exit {r.returncode}, unparseable output; see {logf}")
         return None
     structured = data.get("structured_output")
@@ -1002,6 +1059,8 @@ def profile_env(prof) -> dict:
     return {"AGENT_DISCLOSURE": d.get("markdown", ""), "BINOD_DISCLOSURE_SLACK": d.get("slack", ""),
             "BINOD_DISCLOSURE_MARKER": d.get("marker", "Agent Binod"),
             "BINOD_DASHBOARD_SLUG": prof.get("dashboard_slug") or "", "BINOD_STATE": str(STATE),
+            # Stop retrying on spend-limit 429s and report usage_limit.resets_at in api_retry events.
+            "CLAUDE_CODE_RETRY_WATCHDOG": "1",
             "BINOD_HOOKS": str(HERE / "hooks")}
 
 
@@ -1020,7 +1079,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     prompt = j["prompt"] or build_prompt(cfg, j)
     sid = j["session_id"] or str(uuid.uuid4())
     cmd = [prof.get("claude_bin", "claude"), "-p", prompt, "--model", wf.get("model", "opus"),
-           "--output-format", "json", "--json-schema", json.dumps(WORKER_SCHEMA),
+           "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(WORKER_SCHEMA),
            "--permission-mode", cfg.get("worker_permission_mode", "bypassPermissions"),
            "--permission-prompts", "none", "--settings", str(HERE / "worker-settings.json"),
            "--append-system-prompt", system]
@@ -1053,6 +1112,14 @@ KILLED: dict = {}  # job id -> why the watcher killed it (for its failure card)
 def dispatch(con, prof, cfg) -> None:
     # finish
     for jid, (proc, started, logf) in list(RUNNING.items()):
+        read_stream(jid, logf)
+    gate, why, until = usage_gate(con, prof, cfg)
+    if gate == "stop":
+        for jid, (proc, started, logf) in RUNNING.items():
+            if jid not in USAGE_STOPPED and proc.poll() is None:
+                proc.kill(); log(f"job {jid} stopped at the plan limit ({why})")
+                USAGE_STOPPED[jid] = until or time.time() + 3600
+    for jid, (proc, started, logf) in list(RUNNING.items()):
         timeout = cfg["workflows"].get(con.execute("SELECT workflow FROM jobs WHERE id=?", (jid,)).fetchone()["workflow"], {}).get("timeout_min", 60) * 60
         if proc.poll() is None:
             if time.time() - started > timeout:
@@ -1064,12 +1131,8 @@ def dispatch(con, prof, cfg) -> None:
     # wake sleepers
     con.execute("UPDATE jobs SET status='queued' WHERE status='sleeping' AND wake_at <= ?", (iso(),))
     con.commit()
-    if cfg.get("paused"):
-        return
-    spent = con.execute("SELECT COALESCE(SUM(cost_usd),0) s FROM jobs WHERE created >= ?", (dt.date.today().isoformat(),)).fetchone()["s"]
-    if spent >= cfg.get("daily_budget_usd", 1e9):
-        notify_once(con, prof, "budget", "blocked", f"Daily budget reached (${spent:.0f}); new jobs wait until tomorrow")
-        return
+    if cfg.get("paused") or gate != "ok":
+        return  # at the hold line no new job starts; only included plan usage is ever used
     free = cfg.get("max_workers", 3) - len(RUNNING)
     if free <= 0:
         return
@@ -1108,10 +1171,19 @@ def dispatch(con, prof, cfg) -> None:
 def finish(con, prof, jid, logf: Path) -> None:
     j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
     text = logf.read_text()
-    try:
-        data = json.loads(text[text.index("{"):])
-    except Exception:  # noqa: BLE001
-        data = {}
+    STREAM_OFFSETS.pop(jid, None)
+    us.record_lines(STATE, text[-200000:])
+    data = stream_result(text)
+    if jid in USAGE_STOPPED:
+        until = USAGE_STOPPED.pop(jid)
+        con.execute("UPDATE jobs SET status='sleeping', wake_at=?, pid=NULL, cost_usd=?, prompt=? WHERE id=?",
+                    (iso(dt.datetime.fromtimestamp(until + 120, dt.timezone.utc)), (j["cost_usd"] or 0) + (data.get("total_cost_usd") or 0),
+                     "Binod stopped you at the subscription's usage limit and the limit has now reset. Check what you "
+                     "had already done (a step may have half-finished), then continue where you left off. Same rules; "
+                     "finish with a verdict.", jid))
+        con.commit()
+        log(f"job {jid} -> sleeping until the plan limit resets")
+        return
     v = data.get("structured_output")
     if v is None:
         try:

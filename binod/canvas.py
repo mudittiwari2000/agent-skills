@@ -20,7 +20,9 @@ import sys
 
 CATS = {"git_push", "gitlab_write", "jira_write", "slack_send", "slack_draft", "artifact_write", "ci_play"}
 AUTONOMY = {"auto", "approve", "notify"}
-MODELS = {"opus", "sonnet", "haiku", "fable"}
+# No fable: in `claude -p` its requests bill to usage credits without asking, and Binod uses only
+# the plan's included usage (21 Dec 2026).
+MODELS = {"opus", "sonnet", "haiku"}
 PURPOSES = {"review-requests", "questions", "all"}
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 YES = {"yes", "y", "true", "on", "1", "✅", ":white_check_mark:", "x", "[x]"}
@@ -94,7 +96,8 @@ def render(cfg: dict) -> str:
             ("Work ends", wh.get("end", "19:00")), ("Scan every (min)", cfg.get("scan_interval_min", 5)),
             ("Scan off hours every (min)", cfg.get("scan_interval_off_hours_min", 30)),
             ("GitLab poll every (min)", cfg.get("gitlab_interval_min", 3)), ("Jobs at once", cfg.get("max_workers", 3)),
-            ("Daily budget USD", cfg.get("daily_budget_usd", 250)),
+            ("Hold new jobs at plan use (%)", round(cfg.get("usage_hold_at", 0.90) * 100)),
+            ("Stop Binod at plan use (%)", round(cfg.get("usage_stop_at", 0.97) * 100)),
             ("Jira projects", ", ".join(cfg.get("jira", {}).get("projects", []))),
             ("Jira mentions", "yes" if cfg.get("jira", {}).get("enabled", True) else "no")]),
         "# Watched channels",
@@ -263,9 +266,18 @@ def parse(md: str, known_workflows=None) -> tuple[dict, list[str]]:
     for key, label, lo, hi in [("scan_interval_min", "scan every (min)", 2, 120),
                                ("scan_interval_off_hours_min", "scan off hours every (min)", 5, 720),
                                ("gitlab_interval_min", "gitlab poll every (min)", 1, 120),
-                               ("max_workers", "jobs at once", 1, 8), ("daily_budget_usd", "daily budget usd", 1, 100000)]:
+                               ("max_workers", "jobs at once", 1, 8)]:
         if label in kv:
             cfg[key] = _int(kv[label], label, errs, lo, hi)
+    # Binod runs only on the plan's included usage, never extra usage (owner, 21 Dec 2026).
+    for key, label, lo, hi in [("usage_hold_at", "hold new jobs at plan use (%)", 50, 99),
+                               ("usage_stop_at", "stop binod at plan use (%)", 60, 99)]:
+        if label in kv:
+            v = _int(kv[label], label, errs, lo, hi)
+            if isinstance(v, int):
+                cfg[key] = v / 100
+    if cfg.get("usage_hold_at", 0.90) > cfg.get("usage_stop_at", 0.97):
+        errs.append("Hold new jobs at plan use (%) must not be above Stop Binod at plan use (%)")
     cfg["jira"] = {"projects": [x.upper() for x in _list(kv.get("jira projects", ""))],
                    "enabled": _bool(kv.get("jira mentions", "yes"), "Jira mentions", errs)}
 

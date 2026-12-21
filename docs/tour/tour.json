@@ -509,7 +509,7 @@
           },
           {
             "title": "Queue with dedup, per-target locks, concurrency cap, work hours, shadow/live and per-workflow autonomy",
-            "why": "Reviews, monitors, comment fixes, conflict merges and failed-pipeline fixes run themselves; ship-it runs only when you ask.",
+            "why": "Reviews, monitors, comment fixes, conflict merges and failed-pipeline fixes run themselves; ship-it runs only when you ask. Runs only on the plan's included usage: holds new jobs at 90% of a window, stops everything at 97% or on any sign of extra usage, and resumes after the reset (21 Dec 2026).",
             "done": true
           },
           {
