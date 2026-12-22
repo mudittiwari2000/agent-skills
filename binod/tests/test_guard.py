@@ -3,8 +3,9 @@ G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os"
 TBL="| Id | Name |\n| --- | --- |\n| C0PLAT | \\#plat |"
 import hashlib
 def bh(md): return hashlib.sha256("\n".join(l.rstrip() for l in md.strip().split("\n")).encode()).hexdigest()
-def run(tool,inp,allow="",job="7",plays="",blocks="",state=None,transcript=None,grant="",post=False):
+def run(tool,inp,allow="",job="7",plays="",blocks="",state=None,transcript=None,grant="",post=False,reaction=""):
     env={**os.environ,"BINOD_CANVAS_ID":"F0CTRL","BINOD_CANVAS_BLOCKS":blocks,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
+    env["BINOD_REACTION"]=reaction
     if not job: env.pop("BINOD_JOB")
     if state: env["BINOD_STATE"]=state
     if grant: env["BINOD_SEND_GRANT"]=grant
@@ -53,6 +54,8 @@ cases=[
  ("robot reaction w/ send", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"robot_face"},"slack_send"),"allow"),
  ("robot reaction no perm", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"robot_face"},"slack_draft"),"DENY"),
  ("other emoji", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"thumbsup"},"slack_send"),"DENY"),
+ ("profile reaction", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"agentx"},"slack_send",reaction="agentx"),"allow"),
+ ("default emoji when profile differs", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"C0PLAT","message_ts":"1.2","emoji":"robot_face"},"slack_send",reaction="agentx"),"DENY"),
  ("robot reaction off-list", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"D0SOMEDM","message_ts":"1.2","emoji":"robot_face"},"slack_send"),"DENY"),
  ("ci play approved", run("Bash",{"command":"glab ci trigger 555 -R acme/api"},"ci_play",plays="555"),"allow"),
  ("ci play api approved", run("Bash",{"command":"glab api -X POST projects/9/jobs/555/play"},"ci_play,gitlab_write",plays="555"),"allow"),

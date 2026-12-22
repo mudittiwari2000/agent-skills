@@ -752,7 +752,7 @@ def canvas_hold_blocks(con, prof, cfg, new: dict) -> bool:
     return True
 
 
-AGENT_POST_RE = re.compile(r"auto-reply from Agent|^\s*:(robot_face|agent-[a-z0-9_-]+):", re.I)
+AGENT_POST_RE = re.compile(r"auto-reply from Agent|^\s*:(robot_face|binod|agent-[a-z0-9_-]+):", re.I)
 HELP_MAX_PER_THREAD = 6  # channel-help jobs per thread per day
 
 
@@ -1059,6 +1059,7 @@ def profile_env(prof) -> dict:
     return {"AGENT_DISCLOSURE": d.get("markdown", ""), "BINOD_DISCLOSURE_SLACK": d.get("slack", ""),
             "BINOD_DISCLOSURE_MARKER": d.get("marker", "Agent Binod"),
             "BINOD_DASHBOARD_SLUG": prof.get("dashboard_slug") or "", "BINOD_STATE": str(STATE),
+            "BINOD_REACTION": prof.get("reaction") or "robot_face",
             # Stop retrying on spend-limit 429s and report usage_limit.resets_at in api_retry events.
             "CLAUDE_CODE_RETRY_WATCHDOG": "1",
             "BINOD_HOOKS": str(HERE / "hooks")}
@@ -1070,7 +1071,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     system = (HERE / "prompts/worker.md").read_text().format(
         job_id=j["id"], workflow=j["workflow"], allow=j["allow"] or "(read-only: no external writes)",
         approve_allow=",".join(sorted(set(wf.get("allow", [])) | set(wf.get("approve_allow", [])))) or "(none)",
-        owner=prof.get("owner_name", "the user"))
+        owner=prof.get("owner_name", "the user"), reaction=prof.get("reaction") or "robot_face")
     if wf.get("autonomy") == "approve" and not j["prompt"]:
         system += ("\nThis workflow is set to 'approve': do all the preparation, then finish with needs_approval "
                    "before any push, post or send.\n")

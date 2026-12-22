@@ -105,7 +105,7 @@ def render(cfg: dict) -> str:
         _table(["Channel id", "Name", "Purpose"], [[c.get("id", ""), c.get("name", ""), c.get("purpose", "")]
                                                     for c in cfg.get("watch_channels", [])]),
         "# Binod may reply in",
-        "The only channels or DMs where Binod may send a message itself (posts carry the 🤖 Agent Binod line). "
+        "The only channels or DMs where Binod may send a message itself (posts carry the Agent Binod disclosure line). "
         "Everywhere else it leaves unsent drafts for you. Binod's alerts to the agent desk use the bot and are separate.",
         table_md(cfg, "reply_in"),
         "# People",
@@ -123,7 +123,7 @@ def render(cfg: dict) -> str:
         "# Workflows",
         "Autonomy: auto (runs and acts), approve (prepares, waits for `approve N`), notify (only tells you). "
         "Permissions: git_push, gitlab_write, jira_write, slack_send, slack_draft, artifact_write, ci_play (play an approved manual job). Merging, approving, "
-        "tags, prod and editing Binod are never allowed; unreviewed posts carry the 🤖 Agent Binod line.",
+        "tags, prod and editing Binod are never allowed; unreviewed posts carry the Agent Binod disclosure line.",
         _table(["Workflow", "Enabled", "Autonomy", "Model", "Timeout min", "Allowed", "On approval"],
                [[n, "yes" if w.get("enabled", True) else "no", w.get("autonomy", "notify"), w.get("model", "opus"),
                  w.get("timeout_min", 60), ", ".join(w.get("allow", [])), ", ".join(w.get("approve_allow", []))]

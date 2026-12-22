@@ -26,7 +26,7 @@ Jira mentions ──────────────────────
 | You're a reviewer on an MR, or it gets new commits | `mr-review` | auto: reviews and posts on the MR |
 | An MR review is requested in a watched channel | `mr-review` | auto |
 | New unresolved threads on your MR | `mr-comments` (mr-comment-resolution) | auto: fixes, pushes, replies on the MR and in the review thread (switch to approve on the canvas to hold pushes) |
-| Someone asks for help or a question in a watched `all` channel (e.g. #platform-devs) | `channel-help` | auto: investigates and replies in the thread when sure and harmless (🤖 line + robot reaction); otherwise the exact reply waits for `approve N` in the desk. Skips messages for someone else or another agent, ones already answered, and agent posts; at most 6 jobs per thread a day |
+| Someone asks for help or a question in a watched `all` channel (e.g. #platform-devs) | `channel-help` | auto: investigates and replies in the thread when sure and harmless (disclosure line + Binod's reaction emoji); otherwise the exact reply waits for `approve N` in the desk. Skips messages for someone else or another agent, ones already answered, and agent posts; at most 6 jobs per thread a day |
 | Your ready MR conflicts with its target branch | `mr-conflicts` | auto: merges the target in, re-bumps the version, runs the checks and pushes (stops if a check fails) |
 | Your ready MR's latest pipeline failed | `mr-pipeline` | auto: classifies the failure, fixes and pushes a code failure; flaky or infra failures are reported for you to retry; never retries jobs |
 | Your MR merges | `monitor-dev-ci` | auto |
@@ -46,7 +46,7 @@ Jira mentions ──────────────────────
 
 Some things are blocked for every job: merging or approving MRs, creating or pushing tags, pushing to protected branches, `--force` without lease, asking a question (nobody is there), scheduling crons, and editing Binod's config, hooks, settings or the Slack allowlist.
 
-**Disclosure.** Anything posted without you reading it first (MR notes and replies, Slack messages, Jira comments) must carry the disclosure line, for example `🤖 Auto-posted by Agent Binod, <you>'s agent…`. The guard refuses a post without it, and the review-posting scripts add it themselves from `AGENT_DISCLOSURE`. Drafts you send yourself carry no line.
+**Disclosure.** Anything posted without you reading it first (MR notes and replies, Slack messages, Jira comments) must carry the disclosure line, for example `🤖 Auto-posted by Agent Binod, <you>'s agent…` (the Slack line can open with a custom emoji instead; set `disclosure.slack` in the profile). Binod's only Slack reaction is the profile's `reaction` emoji (default `robot_face`). The guard refuses a post without it, and the review-posting scripts add it themselves from `AGENT_DISCLOSURE`. Drafts you send yourself carry no line.
 
 `python3 tests/test_guard.py` runs the guard's decision table.
 

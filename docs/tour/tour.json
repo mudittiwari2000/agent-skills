@@ -514,7 +514,7 @@
           },
           {
             "title": "Guard hook loaded only into worker sessions",
-            "why": "Blocks merges, approvals, tags, protected pushes, pipeline retries and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts; reactions are robot_face only. Unsent drafts are allowed everywhere; `approve N` grants that job a send to the conversation it named, in both guards, for one run. Every blocked or failed job posts a failure card (what failed, why, evidence, how to unblock, how to prevent; `why N` shows it; repeats are flagged). Expired logins (AWS SSO) come to the desk as a phone login link, and blocked jobs resume by themselves. 64 tests. Top-level posts go out once: a post about a ticket, MR or tag that a Binod job already sent or drafted in that conversation is refused, and a send needs a read of the conversation first (18 Dec 2026).",
+            "why": "Blocks merges, approvals, tags, protected pushes, pipeline retries and self-edits; limits where Binod may send; requires the 🤖 disclosure line on unreviewed posts; reactions are the profile's one emoji only (default robot_face). Unsent drafts are allowed everywhere; `approve N` grants that job a send to the conversation it named, in both guards, for one run. Every blocked or failed job posts a failure card (what failed, why, evidence, how to unblock, how to prevent; `why N` shows it; repeats are flagged). Expired logins (AWS SSO) come to the desk as a phone login link, and blocked jobs resume by themselves. 64 tests. Top-level posts go out once: a post about a ticket, MR or tag that a Binod job already sent or drafted in that conversation is refused, and a send needs a read of the conversation first (18 Dec 2026).",
             "done": true
           },
           {
@@ -529,7 +529,7 @@
           },
           {
             "title": "Comment rounds, review requests and testing requests end to end",
-            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line. Every message Binod replies to gets a :robot_face: reaction. In #platform-devs it also helps with questions like a teammate: sure and harmless answers go in the thread, anything else waits for approval in the desk.",
+            "why": "Fixes are pushed and replied to; review and testing requests are posted where Binod may reply, with the 🤖 line. Every message Binod replies to gets Binod's reaction emoji (a custom :binod: emoji in the overlay, default :robot_face:). In #platform-devs it also helps with questions like a teammate: sure and harmless answers go in the thread, anything else waits for approval in the desk.",
             "done": true
           },
           {

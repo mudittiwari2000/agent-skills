@@ -18,7 +18,7 @@ For each entry in {watch}: `slack_read_channel` with oldest {oldest}. Emit an it
 - purpose is "all", the message is not a review request, and someone asks for help or asks a question a developer on the team could answer (code, tests, CI, local setup, an MR or pipeline, how something works, "anyone available?"). Use kind "help_request". This includes messages to the owner or the whole channel.
 - purpose is "questions", the message is not a review request, and it asks the owner or the whole channel something the owner is likely to answer. Use kind "mention".
 - Thread follow-ups: for messages in this channel from the last 2 days whose thread has replies newer than {oldest}, read the thread. If an Agent Binod reply is in it, emit each newer reply by someone else as "help_request" (with `thread_ts`). Otherwise apply the rules above to the newer replies.
-Skip messages written by the owner, and skip any message that is another agent's or Binod's post (it opens with an "auto-reply from Agent …" line or an agent emoji such as :robot_face: or :agent-perry:). Never emit a message twice.
+Skip messages written by the owner, and skip any message that is another agent's or Binod's post (it opens with an "auto-reply from Agent …" line or an agent emoji such as :robot_face:, :binod: or :agent-perry:). Never emit a message twice.
 
 ## 5. Jira ({include_jira})
 Only if this says "yes": find issues in projects [{jira_projects}] updated in the last 20 minutes where someone other than the owner commented and mentioned the owner. Use search_issues, then get_comments. Emit kind "jira_mention" with `jira_key`, the comment text, `from_name`, `permalink` set to the focused-comment URL, `channel_id` "jira" and `ts` set to the comment id.
