@@ -336,6 +336,18 @@ def glab(path: str, tries: int = 3):
         raise RuntimeError(f"glab api {path}: {' '.join(r.stderr.split())[:300]}")
 
 
+def mr_api_path(url: str) -> str | None:
+    m = re.match(r"https://[^/]+/(.+)/-/merge_requests/(\d+)$", url or "")
+    return f"projects/{m.group(1).replace('/', '%2F')}/merge_requests/{m.group(2)}" if m else None
+
+
+def review_active(con, url: str) -> bool:
+    """A review of this MR is waiting or running. Its sensors hold off without marking the commit as
+    seen, so a push made meanwhile is picked up on a later tick instead of being lost."""
+    return con.execute("SELECT 1 FROM jobs WHERE lock=? AND status IN ('queued','running','sleeping','awaiting_approval')",
+                       (f"mr-review:{url}",)).fetchone() is not None
+
+
 def gitlab_tick(con, prof, cfg) -> int:
     me = prof["gitlab_username"]
     seeding = not meta_get(con, "gitlab_seeded", False)
@@ -346,8 +358,39 @@ def gitlab_tick(con, prof, cfg) -> int:
         for mr in glab(f"merge_requests?scope=all&state=opened&reviewer_username={me}&per_page=100"):
             if (mr.get("author") or {}).get("username") == me or not gitlab_allowed(cfg, mr):
                 continue
+            if not seeding and (review_active(con, mr["web_url"])
+                                or meta_get(con, f"reviewed-sha:{mr['web_url']}") == mr.get("sha")):
+                continue
             events.append(("mr-review", mr["web_url"], f"review:{mr['web_url']}:{mr.get('sha')}",
                            {"title": mr["title"], "author": mr["author"]["name"]}))
+
+        # 1b. MRs reviewed from a chat request (I may not be a GitLab reviewer): review again once there
+        # is a new commit and every thread I opened is resolved or answered.
+        cutoff = iso(now() - dt.timedelta(days=14))
+        for row in con.execute("SELECT payload, target, MAX(id) FROM jobs WHERE workflow='mr-review' AND status='done' "
+                               "AND created > ? GROUP BY target", (cutoff,)).fetchall():
+            url, old_sha = row["target"], meta_get(con, f"reviewed-sha:{row['target']}")
+            path = mr_api_path(url)
+            if not (path and old_sha) or review_active(con, url):
+                continue
+            try:
+                mr = glab(path)
+                if mr["state"] in ("merged", "closed"):
+                    meta_set(con, f"reviewed-sha:{url}", None)  # finished: stop polling it
+                if mr["state"] != "opened" or mr["sha"] == old_sha or mr["author"]["username"] == me:
+                    continue
+                discs = glab(f"{path}/discussions?per_page=100")
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                log(str(e))
+                continue
+            threads = [[n for n in d["notes"] if n.get("resolvable")] for d in discs]
+            threads = [t for t in threads if t and t[0]["author"]["username"] == me]
+            if not threads or any(not t[0].get("resolved") and t[-1]["author"]["username"] == me for t in threads):
+                continue  # nothing was asked for, or the author still owes an answer
+            chat = json.loads(row["payload"] or "{}")
+            events.append(("mr-review", url, f"review:{url}:{mr['sha']}",
+                           {k: chat.get(k) for k in ("channel_id", "ts", "thread_ts", "from_id", "from_name",
+                                                     "text", "permalink")}))
 
     # 2. My open MRs: new unresolved threads from someone else.
     mine = glab(f"merge_requests?scope=all&state=opened&author_username={me}&per_page=100")
@@ -552,6 +595,9 @@ def scan(con, prof, cfg) -> None:
     prompt = tmpl.format(
         owner_id=prof["slack_user_id"], desk_id=prof["slack_desk_channel_id"],
         oldest=oldest, oldest_date=dt.datetime.fromtimestamp(last - 90).strftime("%Y-%m-%d"),
+        # Slack's after:DATE leaves out DATE itself, so search from the day before; ts > oldest narrows it.
+        search_after=dt.datetime.fromtimestamp(last - 90 - 86400).strftime("%Y-%m-%d"),
+        followup_oldest=f"{last - 2 * 86400:.6f}",
         watch=json.dumps(cfg["watch_channels"]), canvas_id=prof.get("control_canvas_id") or "",
         include_dms="yes" if (cfg["people"].get("mode") == "everyone" or cfg["people"].get("allow")) else "no",
         include_jira="yes" if (scan_n % max(1, cfg.get("jira_every_n_scans", 3)) == 0 and cfg["jira"].get("enabled")) else "no",
@@ -593,11 +639,24 @@ def scan(con, prof, cfg) -> None:
     elif prof.get("control_canvas_id"):
         log(f"scan: canvas not read: {res.get('notes')}")
     for it in res.get("items", []):
+        if is_stale(it, last - 90):
+            log(f"scan: ignored an old {it['kind']} ({it['channel_id']}:{it['ts']})")
+            continue
         key = f"slack:{it['channel_id']}:{it['ts']}"
         if seen(con, key):
             continue
         mark_seen(con, key)
         handle_item(con, prof, cfg, it)
+
+
+def is_stale(it: dict, oldest: float) -> bool:
+    """The scan reads older messages to find new thread replies; never act on the older ones."""
+    if it["kind"] == "jira_mention":
+        return False  # its ts is a comment id
+    try:
+        return float(it["ts"]) <= oldest
+    except (TypeError, ValueError):
+        return False
 
 
 def notify_once(con, prof, key, status, headline):
@@ -776,8 +835,13 @@ def handle_item(con, prof, cfg, it: dict) -> None:
     elif kind == "review_request" and it.get("mr_url"):
         if not payload.get("thread_ts"):
             payload["thread_ts"] = payload.get("ts")
-        enqueue(con, prof, cfg, "mr-review", it["mr_url"].split("#")[0].rstrip("/"), key=f"review-slack:{it['mr_url']}",
-                source="slack", payload=payload)
+        url = it["mr_url"].split("#")[0].rstrip("/")
+        asked = iso(dt.datetime.fromtimestamp(float(it["ts"]), dt.timezone.utc))
+        if con.execute("SELECT 1 FROM jobs WHERE lock=? AND status='done' AND started > ?", (f"mr-review:{url}", asked)).fetchone():
+            log(f"review request {it['ts']} already covered by a review started after it: {url}"); return
+        # Keyed by message, not only by MR, so asking again for the same MR runs again.
+        enqueue(con, prof, cfg, "mr-review", url,
+                key=f"review-slack:{it['mr_url']}:{it['ts']}", source="slack", payload=payload)
     elif kind in ("help_request", "mention") and it.get("channel_id") in help_chans:
         # Help in a team channel (like a teammate): answer in the thread when sure and harmless,
         # otherwise the exact reply comes to the desk for approval.
@@ -1152,6 +1216,13 @@ def dispatch(con, prof, cfg) -> None:
         wf = cfg["workflows"].get(j["workflow"], {})
         if wf.get("work_hours_only") and not in_work_hours(cfg):
             continue
+        path = mr_api_path(j["target"]) if j["workflow"] == "mr-review" and not j["attempts"] else None
+        if path:
+            # The head this review starts from (not a resume's); a later push makes the sensors fire again.
+            try:
+                meta_set(con, f"reviewed-sha:{j['target']}", glab(path)["sha"])
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                log(str(e))
         cmd, env, sid = worker_cmd(prof, cfg, j)
         logf = LOGS / f"job-{j['id']}-{j['attempts'] + 1}.json"
         out, err = open(logf, "w"), open(logf.with_suffix(".err"), "w")

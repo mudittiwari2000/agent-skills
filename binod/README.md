@@ -25,6 +25,7 @@ Jira mentions ──────────────────────
 |---|---|---|
 | You're a reviewer on an MR, or it gets new commits | `mr-review` | auto: reviews and posts on the MR |
 | An MR review is requested in a watched channel | `mr-review` | auto |
+| An MR you reviewed gets a new commit and all your threads are resolved or answered, or its author says so in the request's thread | `mr-review` | auto: re-reviews |
 | New unresolved threads on your MR | `mr-comments` (mr-comment-resolution) | auto: fixes, pushes, replies on the MR and in the review thread (switch to approve on the canvas to hold pushes) |
 | Someone asks for help or a question in a watched `all` channel (e.g. #platform-devs) | `channel-help` | auto: investigates and replies in the thread when sure and harmless (disclosure line + Binod's reaction emoji); otherwise the exact reply waits for `approve N` in the desk. Skips messages for someone else or another agent, ones already answered, and agent posts; at most 6 jobs per thread a day |
 | Your ready MR conflicts with its target branch | `mr-conflicts` | auto: merges the target in, re-bumps the version, runs the checks and pushes (stops if a check fails) |

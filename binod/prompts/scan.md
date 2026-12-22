@@ -9,15 +9,16 @@ Call `slack_read_canvas` with canvas_id "{canvas_id}". Copy the canvas's markdow
 `slack_read_channel` channel {desk_id}, oldest {oldest}. For every message whose author is {owner_id} (skip bot posts and anyone else), emit an item with kind "desk_command" and the message text exactly as written.
 
 ## 3. Messages to the owner (DMs: {include_dms})
-Only if DMs says "yes": `slack_search_public_and_private` with channel_types "im,mpim", filters "after:{oldest_date}", include_bots false, sort timestamp. Keep messages with ts > {oldest} whose author is not {owner_id}, in conversations that include the owner. Emit kind "dm".
-Always: search keywords ["<@{owner_id}>"] with filters "after:{oldest_date}" across all channel types. For each message with ts > {oldest} not written by the owner, emit kind "mention".
+Only if DMs says "yes": `slack_search_public_and_private` with channel_types "im,mpim", filters "after:{search_after}", include_bots false, sort timestamp. Keep messages with ts > {oldest} whose author is not {owner_id}, in conversations that include the owner. Emit kind "dm".
+Always: search keywords ["<@{owner_id}>"] with filters "after:{search_after}" across all channel types. For each message with ts > {oldest} not written by the owner, emit kind "mention", unless it is in a watched channel: then section 4 decides its kind.
 
 ## 4. Watched channels
 For each entry in {watch}: `slack_read_channel` with oldest {oldest}. Emit an item when:
 - purpose is "review-requests" or "all" and the message (or a reply in its thread) asks for an MR review and contains a merge-request URL. Use kind "review_request", with `mr_url` set to the merge-request URL with no fragment.
 - purpose is "all", the message is not a review request, and someone asks for help or asks a question a developer on the team could answer (code, tests, CI, local setup, an MR or pipeline, how something works, "anyone available?"). Use kind "help_request". This includes messages to the owner or the whole channel.
 - purpose is "questions", the message is not a review request, and it asks the owner or the whole channel something the owner is likely to answer. Use kind "mention".
-- Thread follow-ups: for messages in this channel from the last 2 days whose thread has replies newer than {oldest}, read the thread. If an Agent Binod reply is in it, emit each newer reply by someone else as "help_request" (with `thread_ts`). Otherwise apply the rules above to the newer replies.
+- Thread follow-ups: a channel read with oldest {oldest} hides older messages whose threads got new replies. So always do a second `slack_read_channel` with oldest {followup_oldest}, even when the first read is empty (follow the cursor to the end). For each message whose "latest" thread reply is newer than {oldest}, read the thread. If an Agent Binod reply is in it, emit each newer reply by someone else as "help_request" (with `thread_ts`). Otherwise apply the rules above to the newer replies.
+- Exception, re-review: when the thread's first message has a merge-request URL and a newer reply says the review comments are resolved, fixed or addressed, or asks for another look, emit that reply as "review_request" instead, with `mr_url` taken from the first message and `thread_ts` set.
 Skip messages written by the owner, and skip any message that is another agent's or Binod's post (it opens with an "auto-reply from Agent …" line or an agent emoji such as :robot_face:, :binod: or :agent-perry:). Never emit a message twice.
 
 ## 5. Jira ({include_jira})
