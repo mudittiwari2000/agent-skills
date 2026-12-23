@@ -3,11 +3,14 @@ G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os"
 TBL="| Id | Name |\n| --- | --- |\n| C0PLAT | \\#plat |"
 import hashlib
 def bh(md): return hashlib.sha256("\n".join(l.rstrip() for l in md.strip().split("\n")).encode()).hexdigest()
+import tempfile as _tf
+SCRATCH=_tf.mkdtemp(prefix="binod-test-"); os.makedirs(os.path.join(SCRATCH,"logs"),exist_ok=True)
+
 def run(tool,inp,allow="",job="7",plays="",blocks="",state=None,transcript=None,grant="",post=False,reaction="",wf="t",rthread=""):
     env={**os.environ,"BINOD_CANVAS_ID":"F0CTRL","BINOD_CANVAS_BLOCKS":blocks,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
     env["BINOD_REACTION"]=reaction; env["BINOD_WORKFLOW"]=wf; env["BINOD_REVIEW_THREAD"]=rthread
     if not job: env.pop("BINOD_JOB")
-    if state: env["BINOD_STATE"]=state
+    env["BINOD_STATE"]=state or SCRATCH  # never the real state dir: refusals there become Binod issues
     if grant: env["BINOD_SEND_GRANT"]=grant
     ev={"tool_name":tool,"tool_input":inp}
     if transcript: ev["transcript_path"]=transcript
