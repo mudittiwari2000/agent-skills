@@ -1576,7 +1576,7 @@ def watch() -> None:
                for n in json.loads(r["payload"] or "{}").get("needs_login") or []}
     for n in sorted(pending & set(prof.get("logins") or {})):
         start_login(con, prof, n)
-    notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"], level="log")
+    notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
     next_gl = next_scan = next_auth = next_login = 0.0
     while True:
         cfg = load_config()
