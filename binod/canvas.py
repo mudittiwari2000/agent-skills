@@ -88,7 +88,7 @@ def render(cfg: dict) -> str:
     parts = [
         "::: {.callout}\nEdit the tables and lists below; Binod reads this canvas at every scan (5 min in work hours). "
         "Keep the headings and column order. Bad lines are reported in the agent desk and the last good settings stay "
-        "in force. Pause, mode and approvals are commands in the channel: `pause`, `resume`, `mode live`, `approve 12`, `play 12`, `status`. "
+        "in force. Pause, mode and approvals are commands in the channel: `pause`, `resume`, `mode live`, `approve 12`, `play 12`, `status`, `activity` (the log-only events kept out of the desk). "
         "The allowlists can also be changed by asking in the channel (\"add Sunil's DM to the allowlist\"); Binod updates this canvas to match.\n:::",
         "# Schedule and limits",
         "\n".join(f"- {k}: {v}" for k, v in [
