@@ -163,12 +163,33 @@ def mark_seen(con, key):
 
 # ───────────────────────── notify ─────────────────────────
 
-def notify(prof: dict, status: str, headline: str, lines=(), links=(), code=None) -> None:
-    """Post to the agent desk through agent-alerts' notify.py (bot webhook pings the phone)."""
+def record_activity(status, headline, lines=(), links=(), level="action") -> None:
+    """Every desk message and every log-only event, newest last, for `activity` and digests."""
+    try:
+        with open(STATE / "activity.jsonl", "a") as f:
+            f.write(json.dumps({"at": iso(), "level": level, "status": status, "headline": headline,
+                                "lines": [str(x)[:500] for x in lines][:8], "links": list(links)[:5]}) + "\n")
+    except OSError as e:
+        log(f"activity log failed: {e}")
+
+
+def notify(prof: dict, status: str, headline: str, lines=(), links=(), code=None, level="action") -> None:
+    """Post to the agent desk through agent-alerts' notify.py (bot webhook pings the phone).
+
+    level "action" goes to the desk: things the owner must do or decide, and work done for them.
+    level "log" is activity with nothing to act on (a scan that needed no reply, the watcher
+    starting, settings applied). It stays out of the desk (user, 23 Dec 2026): it goes to
+    activity.jsonl, the `activity` desk command, and to a separate log channel when the
+    profile sets notify.log_webhook_cmd."""
+    record_activity(status, headline, lines, links, level)
     n = prof.get("notify", {})
+    wh = n.get("webhook_cmd") if level == "action" else n.get("log_webhook_cmd")
+    if not wh:
+        log(f"[{level}] {headline}")
+        return
     script = (HERE.parent / n.get("script", "skills/agent-alerts/scripts/notify.py")).resolve()
     try:
-        url = subprocess.run(n["webhook_cmd"], capture_output=True, text=True, timeout=20).stdout.strip()
+        url = subprocess.run(wh, capture_output=True, text=True, timeout=20).stdout.strip()
     except Exception as e:  # noqa: BLE001
         log(f"notify: webhook lookup failed: {e}")
         return
@@ -676,7 +697,7 @@ def apply_dashboard_config(con, prof, cfg, new: dict) -> None:
     log(f"config updated from control canvas: {changed}")
     if "slack_allowlist" in changed:
         sync_slack_allowlist(prof, new.get("slack_allowlist") or {})
-    notify(prof, "ok", "Settings updated from the control canvas", lines=[", ".join(changed)])
+    notify(prof, "ok", "Settings updated from the control canvas", lines=[", ".join(changed)], level="log")
 
 
 def sync_slack_allowlist(prof, lists: dict, by: str = "user (control canvas)") -> None:
@@ -875,7 +896,7 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|why|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|why|activity|logs|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
 JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
@@ -938,6 +959,15 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         set_cfg(prof, mode=rest); notify(prof, "ok", f"Mode: {rest}")
     elif verb == "canvas" and rest == "reset":
         meta_set(con, "canvas_sync_hold", None); notify(prof, "ok", "Canvas hold cleared: the canvas wins from the next scan.")
+    elif verb in ("activity", "logs"):
+        n = int(rest) if rest.strip().isdigit() else 15
+        try:
+            rows = [json.loads(x) for x in (STATE / "activity.jsonl").read_text().splitlines()[-200:]]
+        except OSError:
+            rows = []
+        rows = [r for r in rows if r.get("level") == "log"][-min(n, 40):]
+        notify(prof, "ok", f"Last {len(rows)} log-only events (not posted here)",
+               lines=[f"{r['at'][5:16].replace('T', ' ')} {r['headline']}" for r in rows] or ["none"])
     elif verb == "status":
         s = status_snapshot(con, load_config())
         lines = [f"mode {s['mode']} · paused {s['paused']} · plan usage {s['plan_usage']}"]
@@ -1048,6 +1078,9 @@ WORKER_SCHEMA = {
         "summary": {"type": "string", "description": "<=5 short bullets, Slack mrkdwn"},
         "recheck_in_s": {"type": ["integer", "null"]},
         "approval_ask": {"type": ["string", "null"], "description": "exactly what will happen on approval"},
+        "for_owner": {"type": ["string", "null"], "description": "with done: one line on what the owner must do or should know "
+                      "(a draft to send, a tag to create, an MR to approve, something posted or pushed for them). "
+                      "null when nothing happened that needs them; the job then stays out of the agent desk."},
         "links": {"type": "array", "items": {"type": "object", "properties": {"label": {"type": "string"}, "url": {"type": "string"}}}},
         "allowlist_changes": {"type": "array", "description": "allowlist workflow only: the exact list changes the user asked for",
                               "items": {"type": "object", "required": ["op", "list", "id"], "properties": {
@@ -1329,8 +1362,11 @@ def finish(con, prof, jid, logf: Path) -> None:
             p = json.loads(j["payload"] or "{}")
             p["needs_login"] = logins
             upd["payload"] = json.dumps(p)
+        for_owner = (v.get("for_owner") or "").strip()
+        quiet = status == "done" and not for_owner and j["source"] != "desk"
         notify(prof, {"done": "ok", "blocked": "blocked"}.get(status, "failed"), f"{head}: {status}",
-               lines=[v.get("summary", "")] + card_lines + ([f"Waiting on your {', '.join(logins)} login: a login link follows; "
+               level="log" if quiet else "action",
+               lines=([f"*For you:* {for_owner}"] if for_owner else []) + [v.get("summary", "")] + card_lines + ([f"Waiting on your {', '.join(logins)} login: a login link follows; "
                                                  f"the job resumes by itself once you've logged in."] if logins else []),
                links=links)
         for n in logins:
@@ -1540,7 +1576,7 @@ def watch() -> None:
                for n in json.loads(r["payload"] or "{}").get("needs_login") or []}
     for n in sorted(pending & set(prof.get("logins") or {})):
         start_login(con, prof, n)
-    notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
+    notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"], level="log")
     next_gl = next_scan = next_auth = next_login = 0.0
     while True:
         cfg = load_config()
