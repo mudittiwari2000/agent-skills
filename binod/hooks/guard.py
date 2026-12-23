@@ -107,12 +107,85 @@ def referenced_files(cmd):
     return "\n".join(out)
 
 
+def segments(cmd):
+    """Split a shell script into its simple commands at unquoted ; && || | and newlines."""
+    out, cur, q, i = [], "", None, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if q:
+            cur += ch
+            if ch == "\\" and q == '"' and i + 1 < len(cmd):
+                cur += cmd[i + 1]; i += 1
+            elif ch == q:
+                q = None
+        elif ch in "'\"":
+            q = ch; cur += ch
+        elif ch == "\\" and i + 1 < len(cmd):
+            cur += ch + cmd[i + 1]; i += 1
+        elif ch in ";|\n" or (ch == "&" and cmd[i + 1:i + 2] == "&"):
+            out.append(cur); cur = ""
+            if cmd[i + 1:i + 2] in ("&", "|") and ch in "&|":
+                i += 1
+        else:
+            cur += ch
+        i += 1
+    out.append(cur)
+    return [x for x in out if x.strip()]
+
+
+def is_self(path):
+    path = path.strip("'\"")
+    return any(p in path or p in path.rstrip("/") + "/" for p in SELF_PATHS)
+
+
+def writes_self(cmd):
+    """Does any command in the script write to Binod's own files? Checked per command, following cd
+    (relative paths are resolved against it), so a 2>/dev/null or a read elsewhere in the script no
+    longer counts as a write."""
+    cwd = ""
+
+    def full(t):
+        t = t.strip("'\"")
+        return t if t.startswith(("/", "~")) or not cwd else cwd.rstrip("/") + "/" + t
+
+    for seg in segments(cmd):
+        c = " ".join(seg.split())
+        m = re.match(r"(?:\S+=\S+\s+)*cd\s+(\S+)", c)
+        if m:
+            cwd = full(m.group(1)) + "/"
+            c = c[m.end():].lstrip()
+            if not c:
+                continue
+        targets = [t for t in re.findall(r"(?<![0-9&<])>>?\s*([^\s;|&<>]+)", c) if t != "/dev/null" and not t.startswith("&")]
+        if any(is_self(full(t)) for t in targets):
+            return True
+        if re.search(r"\btee\b|\bsed\s+(-\w*i|--in-place)|\bmv\b|\bcp\b|\brm\b|\bchmod\b|\btruncate\b|\bln\b|\bpatch\b|\bgit\s+apply\b", c) and (
+                is_self(cwd) or any(is_self(full(w)) for w in c.split()[1:] if not w.startswith("-"))):
+            return True
+    return False
+
+
+def check_glab_write(c):
+    glab_write = re.search(r"\bglab\s+mr\s+(note|create|update|close|reopen|comment)\b", c) or (
+        re.search(r"\bglab\s+api\b", c) and (
+            re.search(r"(-X|--method)\s*['\"]?(POST|PUT|PATCH|DELETE)", c, re.I) or
+            (re.search(r"\s(-f|-F|--field|--raw-field|--input)(\s|=)", c) and not re.search(r"(-X|--method)\s*['\"]?GET", c, re.I))))
+    if not glab_write:
+        return
+    need("gitlab_write", "A GitLab write")
+    resolve_only = (re.search(r"(-X|--method)\s*['\"]?PUT", c, re.I) and re.search(r"discussions/[0-9a-f]+(\?resolved=(true|false))?\b", c)
+                    and re.search(r"resolved=(true|false)", c) and not re.search(r"\bbody\b|--input|=@", c))
+    if resolve_only:
+        return  # resolving or reopening a thread posts no text, so no disclosure is needed
+    if re.search(r"(notes|discussions)\b|mr\s+note|mr\s+comment", c):
+        need_disclosure(c + "\n" + referenced_files(c), "A GitLab comment")
+
+
 def check_bash(cmd):
     # Normalise git global options (git -C dir / -c k=v / --git-dir=x) so "git -C x push" reads "git push".
     c = " ".join(cmd.split())
     c = re.sub(r"\bgit((?:\s+-[Cc]\s+\S+|\s+--(?:git-dir|work-tree|namespace)[=\s]\S+|\s+--no-pager|\s+--bare)+)\s+", "git ", c)
-    writes_self = re.search(r"(>|\btee\b|sed\s+-i|\bmv\b|\bcp\b|\brm\b|\bjq\b.*>|chmod)", c)
-    if writes_self and any(p in c for p in SELF_PATHS):
+    if writes_self(cmd):
         decide("Binod jobs may not change Binod's config, hooks, settings or the Slack allowlist.")
     if re.search(r"\bgit\s+tag\b(?!\s+(-l|--list|-n|--contains|--points-at)\b)\s+\S", c) or \
        re.search(r"\bgit\s+push\b.*(--tags|refs/tags/|--mirror)", c) or re.search(r"\bglab\s+release\s+create\b", c):
@@ -133,18 +206,10 @@ def check_bash(cmd):
     if re.search(r"jira_review\.py\s+comment\b", c):
         need("jira_write", "Posting a review comment to Jira")
         return
-    glab_write = re.search(r"\bglab\s+mr\s+(note|create|update|close|reopen|comment)\b", c) or (
-        re.search(r"\bglab\s+api\b", c) and (
-            re.search(r"(-X|--method)\s*['\"]?(POST|PUT|PATCH|DELETE)", c, re.I) or
-            (re.search(r"\s(-f|-F|--field|--raw-field|--input)\s", c) and not re.search(r"(-X|--method)\s*['\"]?GET", c, re.I))))
-    if glab_write:
-        need("gitlab_write", "A GitLab write")
-        resolve_only = (re.search(r"(-X|--method)\s*['\"]?PUT", c, re.I) and re.search(r"discussions/[0-9a-f]+(\?resolved=(true|false))?\b", c)
-                        and re.search(r"resolved=(true|false)", c) and not re.search(r"\bbody\b|--input|=@", c))
-        if resolve_only:
-            return  # resolving or reopening a thread posts no text, so no disclosure is needed
-        if re.search(r"(notes|discussions)\b|mr\s+note|mr\s+comment", c):
-            need_disclosure(c + "\n" + referenced_files(c), "A GitLab comment")
+    # Judge each command of a script on its own: flags and paths from a neighbouring read-only command
+    # (glab mr view -F json, grep -F, a GET on .../notes) must not make another one look like a post.
+    for seg in segments(cmd):
+        check_glab_write(" ".join(seg.split()))
     if re.search(r"\bcurl\b.*atlassian\.net.*(-X\s*(POST|PUT|DELETE)|--data|-d\s)", c, re.I):
         need("jira_write", "A Jira write")
     if re.search(r"\bcurl\b.*slack\.com/api/(chat\.|reactions\.)", c):
