@@ -526,8 +526,9 @@ def related_note(rel) -> str:
 
 SCAN_SCHEMA = {
     "type": "object",
-    "required": ["items", "canvas_markdown"],
+    "required": ["items", "canvas_markdown", "slack_read"],
     "properties": {
+        "slack_read": {"type": "boolean", "description": "true only if the Slack read tools actually ran"},
         "canvas_markdown": {"type": ["string", "null"]},
         "items": {"type": "array", "items": {"type": "object", "required": ["kind", "channel_id", "ts"], "properties": {
             "kind": {"enum": ["desk_command", "dm", "mention", "review_request", "help_request", "jira_mention"]},
@@ -610,9 +611,10 @@ def status_snapshot(con, cfg) -> dict:
     }
 
 
-def scan(con, prof, cfg) -> None:
+def scan(con, prof, cfg) -> bool:
+    """One Slack/Jira/canvas intake run. False when Slack couldn't be read (retry soon)."""
     if usage_gate(con, prof, cfg)[0] == "stop":
-        return  # even a small Haiku scan would be extra usage past the limit
+        return True  # even a small Haiku scan would be extra usage past the limit
     last = meta_get(con, "last_scan_epoch") or (time.time() - 30 * 60)
     oldest = f"{last - 90:.6f}"  # overlap; dedup by channel:ts
     scan_n = (meta_get(con, "scan_count") or 0) + 1
@@ -626,7 +628,7 @@ def scan(con, prof, cfg) -> None:
         watch=json.dumps(cfg["watch_channels"]), canvas_id=prof.get("control_canvas_id") or "",
         include_dms="yes" if (cfg["people"].get("mode") == "everyone" or cfg["people"].get("allow")) else "no",
         include_jira="yes" if (scan_n % max(1, cfg.get("jira_every_n_scans", 3)) == 0 and cfg["jira"].get("enabled")) else "no",
-        jira_projects=", ".join(cfg["jira"].get("projects", [])),
+        jira_projects=", ".join(cfg["jira"].get("projects", [])), jira_account_id=prof.get("jira_account_id") or "",
     )
     tools = ",".join(prof["scan_tools"])
     out = run_claude(prompt, model=cfg.get("scan_model", "haiku"), schema=SCAN_SCHEMA, allowed=tools,
@@ -635,8 +637,20 @@ def scan(con, prof, cfg) -> None:
     meta_set(con, "scan_count", scan_n)
     if out is None:
         notify_once(con, prof, "scan-failed", "failed", "Slack/dashboard scan failed (see logs)")
-        return
+        return False
     res = out.get("structured") or {}
+    if res.get("slack_read") is False or (not res and out.get("structured") is None):
+        # Slack wasn't read (the connector didn't load in that run). Don't move the scan window on,
+        # or anything posted in it is never seen; retry in a minute and tell the desk if it persists.
+        misses = (meta_get(con, "scan_misses") or 0) + 1
+        meta_set(con, "scan_misses", misses)
+        log(f"scan: Slack not read (attempt {misses}); window kept from {oldest}: {(res.get('notes') or '')[:200]}")
+        obs.emit("scan_miss", attempt=misses)
+        if misses >= 3:
+            notify_once(con, prof, "scan-slack-missing", "failed",
+                        f"Binod couldn't read Slack in {misses} scans in a row; messages wait until it can (nothing is skipped)")
+        return False
+    meta_set(con, "scan_misses", 0)
     meta_set(con, "last_scan_epoch", time.time())
     meta_set(con, "last_scan", iso())
 
@@ -672,6 +686,7 @@ def scan(con, prof, cfg) -> None:
             continue
         mark_seen(con, key)
         handle_item(con, prof, cfg, it)
+    return True
 
 
 def is_stale(it: dict, oldest: float) -> bool:
@@ -1755,10 +1770,10 @@ def watch() -> None:
                 gitlab_tick(con, prof, cfg); next_gl = t + cfg.get("gitlab_interval_min", 3) * 60
             if t >= next_scan:
                 t0 = time.time()
-                scan(con, prof, cfg)
-                obs.emit("scan", duration_s=round(time.time() - t0, 1), work_hours=in_work_hours(cfg))
+                ok = scan(con, prof, cfg)
+                obs.emit("scan", duration_s=round(time.time() - t0, 1), work_hours=in_work_hours(cfg), ok=ok)
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
-                next_scan = t + gap * 60
+                next_scan = t + (gap * 60 if ok is not False else 60)
             due_reminders(con, prof)
             if t >= next_health:
                 expire_stale(con); health_alerts(con, prof); daily_summary(con, prof, cfg)
