@@ -51,7 +51,7 @@
         "slack_send",
         "slack_draft"
       ],
-      "prompt": "/mr-review {target}\n\nPost the review on the MR (standing preference).\n\nReview-request thread: {permalink}\nIf that is empty, search Slack for this MR's URL or !IID in {review_channels} and take the newest top-level message that asks for a review of it (GitLab-triggered jobs carry no thread). If you find one, follow the skill's pointer-reply rule in that thread: a short reply that the review is on the MR, with the verdict and a link. Send it directly when slack_send is allowed and the channel is one Binod may reply in; otherwise leave an unsent draft there. Say in the verdict which thread you replied in, or that you found none."
+      "prompt": "/mr-review {target}\n\nPost the review on the MR (standing preference).\n\nReview-request thread: {permalink}\nIf that is empty, search Slack for this MR's URL or !IID in {review_channels} and take the newest top-level message that asks for a review of it (GitLab-triggered jobs carry no thread). If you find one, follow the skill's pointer-reply rule in that thread: a short reply that the review is on the MR, with the verdict and a link. Send it directly when slack_send is allowed and either the channel is one Binod may reply in or it is the review-request thread above (that thread is allowed even in a DM: a thread reply there, with the disclosure line, and the reaction on the request; nothing else in that conversation); otherwise leave an unsent draft there. Say in the verdict which thread you replied in, or that you found none."
     },
     "mr-comments": {
       "enabled": true,

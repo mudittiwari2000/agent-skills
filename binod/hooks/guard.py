@@ -165,6 +165,15 @@ def writes_self(cmd):
     return False
 
 
+def in_review_thread(tool, dest, ts):
+    """An mr-review job may reply in the thread where its review was requested (DMs included), and react
+    on that message, nowhere else in that conversation (user, 16 Dec 2026). The watcher sets
+    BINOD_REVIEW_THREAD=<channel>:<thread ts> from the job's own record, not from the worker."""
+    rt = os.environ.get("BINOD_REVIEW_THREAD", "")
+    return bool(rt and ts and os.environ.get("BINOD_WORKFLOW") == "mr-review"
+                and tool in ("slack_send_message", "slack_add_reaction") and rt == f"{dest}:{ts}")
+
+
 def check_glab_write(c):
     glab_write = re.search(r"\bglab\s+mr\s+(note|create|update|close|reopen|comment)\b", c) or (
         re.search(r"\bglab\s+api\b", c) and (
@@ -415,7 +424,7 @@ def check_tool(name, inp, transcript=None):
             need("slack_send", "A Slack message")
             send_ok = set(filter(None, os.environ.get("BINOD_SEND_ALLOW", "").split(",")))
             dest = str(inp.get("channel_id") or inp.get("channel") or "")
-            if dest not in send_ok:
+            if dest not in send_ok and not in_review_thread(tool, dest, str(inp.get("thread_ts") or "")):
                 decide(f"Binod may send only in its own reply list ({', '.join(sorted(send_ok)) or 'empty'}); "
                        f"'{dest}' is not on it. Leave an unsent draft instead, or finish needs_approval.")
             need_disclosure(inp.get("message") or inp.get("text") or blob, "A Slack message")
@@ -432,7 +441,8 @@ def check_tool(name, inp, transcript=None):
             if str(inp.get("emoji", "")).strip(":") != mine:
                 decide(f"Binod reacts only with :{mine}:, on a message it replied to.")
             send_ok = set(filter(None, os.environ.get("BINOD_SEND_ALLOW", "").split(",")))
-            if str(inp.get("channel_id") or "") not in send_ok:
+            if str(inp.get("channel_id") or "") not in send_ok and not in_review_thread(
+                    "slack_add_reaction", str(inp.get("channel_id") or ""), str(inp.get("message_ts") or inp.get("timestamp") or "")):
                 decide("Binod reacts only in channels it may reply in.")
         return
     if name.startswith("mcp__claude-artifacts__"):

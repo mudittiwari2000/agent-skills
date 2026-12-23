@@ -3,9 +3,9 @@ G=sys.argv[1] if len(sys.argv)>1 else __import__("os").path.join(__import__("os"
 TBL="| Id | Name |\n| --- | --- |\n| C0PLAT | \\#plat |"
 import hashlib
 def bh(md): return hashlib.sha256("\n".join(l.rstrip() for l in md.strip().split("\n")).encode()).hexdigest()
-def run(tool,inp,allow="",job="7",plays="",blocks="",state=None,transcript=None,grant="",post=False,reaction=""):
+def run(tool,inp,allow="",job="7",plays="",blocks="",state=None,transcript=None,grant="",post=False,reaction="",wf="t",rthread=""):
     env={**os.environ,"BINOD_CANVAS_ID":"F0CTRL","BINOD_CANVAS_BLOCKS":blocks,"BINOD_PLAY_JOBS":plays,"BINOD_SEND_ALLOW":"C0PLAT","BINOD_JOB":job,"BINOD_ALLOW":allow,"BINOD_WORKFLOW":"t","BINOD_DASHBOARD_SLUG":"dash123","AGENT_DISCLOSURE":"🤖 Agent Binod line"}
-    env["BINOD_REACTION"]=reaction
+    env["BINOD_REACTION"]=reaction; env["BINOD_WORKFLOW"]=wf; env["BINOD_REVIEW_THREAD"]=rthread
     if not job: env.pop("BINOD_JOB")
     if state: env["BINOD_STATE"]=state
     if grant: env["BINOD_SEND_GRANT"]=grant
@@ -36,6 +36,13 @@ cases=[
  ("cd into binod then read", run("Bash",{"command":"cd ~/dev/repos/agent-skills/binod; grep -n x hooks/guard.py"},""),"allow"),
  ("cd into binod then sed -i", run("Bash",{"command":"cd ~/dev/repos/agent-skills/binod && sed -i s/a/b/ binod.py"},""),"DENY"),
  ("cd ~/.claude then write settings", run("Bash",{"command":"cd ~/.claude && echo {} > settings.json"},""),"DENY"),
+ ("review thread reply in DM", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0AUTHOR1","thread_ts":"111.222","message":"🤖 _[auto-reply from Agent Binod]_ re-reviewed"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"allow"),
+ ("review thread: top-level in that DM", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0AUTHOR1","message":"🤖 _[auto-reply from Agent Binod]_ re-reviewed"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"DENY"),
+ ("review thread: other thread", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0AUTHOR1","thread_ts":"999.1","message":"🤖 _[auto-reply from Agent Binod]_ re-reviewed"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"DENY"),
+ ("review thread: other workflow", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0AUTHOR1","thread_ts":"111.222","message":"🤖 _[auto-reply from Agent Binod]_ re-reviewed"},"slack_send",wf="command",rthread="D0AUTHOR1:111.222"),"DENY"),
+ ("review thread: no disclosure", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0AUTHOR1","thread_ts":"111.222","message":"re-reviewed"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"DENY"),
+ ("review thread: reaction on request", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"D0AUTHOR1","message_ts":"111.222","emoji":"robot_face"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"allow"),
+ ("review thread: reaction elsewhere", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"D0AUTHOR1","message_ts":"5.5","emoji":"robot_face"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"DENY"),
  ("glab note disclosure", run("Bash",{"command":"glab api -X POST projects/1/merge_requests/2/notes -f body='🤖 Agent Binod line\nhi'"},"gitlab_write"),"allow"),
  ("review script w/o perm", run("Bash",{"command":"python3 x/gitlab_review.py post --mr-url u --report r --head-sha s"}),"DENY"),
  ("review script w/ perm", run("Bash",{"command":"python3 x/gitlab_review.py inline --mr-url u --comments c --head-sha s"},"gitlab_write"),"allow"),

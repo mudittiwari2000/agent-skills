@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -726,9 +727,19 @@ def sync_slack_allowlist(prof, lists: dict, by: str = "user (control canvas)") -
     log("slack allowlist synced from dashboard")
 
 
-def job_grants(prof, jid: int, ids=(), reason: str = "") -> None:
+def review_thread(j):
+    """(channel, thread ts) of the Slack message that asked for this mr-review, from the job's own record."""
+    if j["workflow"] != "mr-review":
+        return None
+    p = json.loads(j["payload"] or "{}")
+    ch, ts = p.get("channel_id"), p.get("thread_ts") or p.get("ts")
+    return (ch, ts) if ch and ts and SLACK_ID_RE.match(str(ch)) else None
+
+
+def job_grants(prof, jid: int, ids=(), reason: str = "", thread=None) -> None:
     """Write (ids given) or clear (no ids) a job's temporary grants in the Slack send-guard allowlist.
-    The guard honours .job_grants[] only for that BINOD_JOB and before expires."""
+    The guard honours .job_grants[] only for that BINOD_JOB and before expires. thread=(channel, ts)
+    adds a thread-scoped grant (reply in that thread only) for an mr-review job's pointer reply."""
     path_cmd = prof.get("slack_allowlist_path_cmd")
     if not path_cmd:
         return
@@ -741,6 +752,9 @@ def job_grants(prof, jid: int, ids=(), reason: str = "") -> None:
     exp = iso(now() + dt.timedelta(hours=3))
     keep += [{"id": i, "job": str(jid), "expires": exp, "by": "user (agent desk approve)",
               "reason": reason.strip()[:300]} for i in ids]
+    if thread:
+        keep += [{"id": thread[0], "job": str(jid), "thread_ts": thread[1], "expires": exp,
+                  "by": "user standing rule (16 Dec 2026)", "reason": "mr-review pointer reply in the review-request thread"}]
     if keep == cur.get("job_grants", []):
         return
     cur["job_grants"] = keep
@@ -1067,9 +1081,14 @@ def reject(con, prof, jid: int):
 
 def promote(con, prof, jid: int):
     """Run a job that shadow mode or notify-only autonomy held back."""
-    con.execute("UPDATE jobs SET status='queued' WHERE id=? AND status IN ('shadow','notified')", (jid,))
+    n = con.execute("UPDATE jobs SET status='queued' WHERE id=? AND status IN ('shadow','notified')", (jid,)).rowcount
+    if not n:  # an expired job: run it again, from its own session when it has one
+        n = con.execute("UPDATE jobs SET status='queued', finished=NULL, prompt=CASE WHEN session_id IS NULL THEN NULL ELSE ? END "
+                        "WHERE id=? AND status='expired'",
+                        ("This job expired while waiting and the owner asked to run it again. Things may have moved on: "
+                         "re-check the current state first, then continue the workflow and finish with a verdict.", jid)).rowcount
     con.commit()
-    notify(prof, "ok", f"#{jid} queued")
+    notify(prof, "ok" if n else "blocked", f"#{jid} queued" if n else f"#{jid} can't be run again (not held back or expired)")
 
 
 # ───────────────────────── workers ─────────────────────────
@@ -1188,6 +1207,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     cmd += ["--resume", resume] if resume else ["--session-id", sid, "--name", f"Binod #{j['id']} · {j['workflow']} · {short(j['target'])}"]
     env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
            "BINOD_ALLOW": j["allow"] or "",
+           "BINOD_REVIEW_THREAD": ":".join(review_thread(j) or ()),
            **obs.otel_env(j["id"], j["workflow"]),
            "BINOD_PLAY_JOBS": ",".join(str(x) for x in json.loads(j["payload"] or "{}").get("play_jobs") or []),
            "BINOD_SEND_ALLOW": ",".join([c["id"] for c in cfg.get("binod_send", []) if c.get("id")]
@@ -1262,6 +1282,10 @@ def dispatch(con, prof, cfg) -> None:
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 log(str(e))
         cmd, env, sid = worker_cmd(prof, cfg, j)
+        rt = review_thread(j)
+        if rt and "slack_send" in (j["allow"] or ""):
+            grant = json.loads(j["payload"] or "{}").get("send_grant") or []
+            job_grants(prof, j["id"], grant, "approve", thread=rt)
         logf = LOGS / f"job-{j['id']}-{j['attempts'] + 1}.json"
         out, err = open(logf, "w"), open(logf.with_suffix(".err"), "w")
         proc = subprocess.Popen(cmd, cwd=os.path.expanduser(prof.get("work_dir", "~")), env=env, stdout=out,
@@ -1540,6 +1564,134 @@ def due_reminders(con, prof) -> None:
         meta_set(con, "reminders", keep)
 
 
+# ───────────────────────── health: expiry, pattern alerts, daily summary ─────────────────────────
+
+APPROVAL_TTL_H = 48   # an approval nobody answered in 2 days is stale; it also holds its MR/ticket lock
+SHADOW_TTL_H = 24
+
+
+def expire_stale(con) -> list:
+    """Expire unanswered approvals and old shadow jobs so they stop holding locks and confusing
+    bare `approve`/`send`. They are listed in the daily summary; `run N` re-runs one."""
+    now_ = now()
+    out = []
+    for j in con.execute("SELECT * FROM jobs WHERE status IN ('awaiting_approval','shadow','notified')").fetchall():
+        ttl = APPROVAL_TTL_H if j["status"] == "awaiting_approval" else SHADOW_TTL_H
+        since = j["finished"] or j["started"] or j["created"]
+        try:
+            age_h = (now_ - dt.datetime.fromisoformat(since)).total_seconds() / 3600
+        except (TypeError, ValueError):
+            continue
+        if age_h >= ttl:
+            con.execute("UPDATE jobs SET status='expired', finished=? WHERE id=?", (iso(), j["id"]))
+            out.append(j)
+            log(f"job {j['id']} {j['workflow']} expired after {age_h:.0f}h in {j['status']}")
+            obs.emit("job_expired", job=j["id"], workflow=j["workflow"], was=j["status"], age_h=round(age_h))
+    if out:
+        con.commit()
+        meta_set(con, "expired_pending", (meta_get(con, "expired_pending", []) or [])
+                 + [{"id": j["id"], "workflow": j["workflow"], "target": j["target"], "was": j["status"]} for j in out])
+    return out
+
+
+def recent_denials(hours=24) -> list:
+    cut = (now() - dt.timedelta(hours=hours)).isoformat()
+    try:
+        rows = [json.loads(x) for x in (LOGS / "denials.jsonl").read_text().splitlines()[-500:]]
+    except (OSError, ValueError):
+        return []
+    return [r for r in rows if r.get("at", "") >= cut]
+
+
+def health_alerts(con, prof) -> None:
+    """Pattern alerts to the desk, each at most once a day: a failure that keeps coming back, a guard
+    rule refusing the same thing again and again, a job that should have woken but didn't, and
+    observability shipping that has stopped."""
+    cut = (now() - dt.timedelta(hours=24)).isoformat()
+    for f in con.execute("SELECT signature, workflow, category, cause, prevent, COUNT(*) n FROM failures WHERE at >= ? "
+                         "GROUP BY signature HAVING n >= 3", (cut,)).fetchall():
+        notify_once(con, prof, f"repeat-failure-{f['signature']}", "failed",
+                    f"Same failure {f['n']}x in 24h: {f['workflow']} · {f['category']}")
+    rules = {}
+    for d in recent_denials():
+        k = (d.get("workflow"), (d.get("reason") or "")[:90])
+        rules[k] = rules.get(k, 0) + 1
+    for (wf, why), n in rules.items():
+        if n >= 3:
+            notify_once(con, prof, f"repeat-refusal-{wf}-{hashlib.sha1(why.encode()).hexdigest()[:8]}", "blocked",
+                        f"The guard refused {wf} {n}x in 24h for the same rule: {why}")
+    late = (now() - dt.timedelta(minutes=30)).isoformat()
+    for j in con.execute("SELECT id, workflow, target FROM jobs WHERE status='sleeping' AND wake_at < ?", (late,)).fetchall():
+        notify_once(con, prof, f"late-wake-{j['id']}", "blocked",
+                    f"#{j['id']} {j['workflow']} · {short(j['target'])} should have woken 30+ min ago and hasn't")
+    last_ok = obs.last_ok(STATE)
+    if obs.config() and last_ok and time.time() - last_ok > 15 * 60:
+        notify_once(con, prof, "obs-down", "failed",
+                    "Logs aren't reaching OpenObserve (15+ min). Binod keeps them locally; check tmux session binod-obs.")
+
+
+def daily_summary(con, prof, cfg, force=False) -> bool:
+    """Once per work day, soon after work starts: the last day in one desk message."""
+    tz = ZoneInfo(cfg.get("work_hours", {}).get("tz", "UTC"))
+    today = dt.datetime.now(tz).date().isoformat()
+    if not force and (meta_get(con, "summary_day") == today or not in_work_hours(cfg)):
+        return False
+    since = meta_get(con, "summary_since") or (now() - dt.timedelta(hours=24)).isoformat()
+    jobs = con.execute("SELECT * FROM jobs WHERE finished >= ? AND status <> 'expired' ORDER BY id", (since,)).fetchall()
+    by = {}
+    for j in jobs:
+        by[j["status"]] = by.get(j["status"], 0) + 1
+    lines = [("Jobs: " + ", ".join(f"{n} {k}" for k, n in sorted(by.items(), key=lambda x: -x[1]))) if jobs else "No jobs finished."]
+    waiting = con.execute("SELECT id, workflow, target, approval_ask FROM jobs WHERE status='awaiting_approval' ORDER BY id").fetchall()
+    if waiting:
+        lines.append("*Waiting for you:* " + "; ".join(f"#{w['id']} {w['workflow']}: {(w['approval_ask'] or '')[:80]}" for w in waiting))
+    fails = con.execute("SELECT job_id, workflow, category, cause, prevent FROM failures WHERE at >= ? ORDER BY id", (since,)).fetchall()
+    for f in fails[:5]:
+        lines.append(f"*Failed* #{f['job_id']} {f['workflow']} ({f['category']}): {(f['cause'] or '')[:140]}"
+                     + (f" → fix: {(f['prevent'] or '')[:140]}" if f["prevent"] else ""))
+    rules = {}
+    for d in recent_denials():
+        k = (d.get("workflow"), (d.get("reason") or "")[:80])
+        rules[k] = rules.get(k, 0) + 1
+    for (wf, why), n in sorted(rules.items(), key=lambda x: -x[1])[:3]:
+        lines.append(f"*Guard refused* {wf} {n}x: {why}")
+    exp = meta_get(con, "expired_pending", []) or []
+    if exp:
+        lines.append("*Expired unanswered:* " + ", ".join(f"#{e['id']} {e['workflow']}" for e in exp)
+                     + " (say `run N` to redo one)")
+    snap = us.current(STATE) or {}
+    w = snap.get("windows") or {}
+    if w:
+        lines.append("Plan use now: " + ", ".join(f"{k.replace('_', ' ')} {round(100 * (v.get('util') or 0))}%" for k, v in w.items()))
+    lines.append("Dashboards: http://127.0.0.1:5080 (on the laptop) · `activity` for log-only events")
+    notify(prof, "ok", f"Binod daily summary ({len(jobs)} jobs since {since[5:16].replace('T', ' ')} UTC)", lines=lines)
+    meta_set(con, "summary_day", today)
+    meta_set(con, "summary_since", iso())
+    meta_set(con, "expired_pending", [])
+    return True
+
+
+def watchdog() -> None:
+    """Runs beside the watcher (tmux session binod-obs): tells the desk when the watcher stops ticking,
+    which the watcher can't report itself, and when it is back."""
+    prof = load_profile()
+    down = False
+    while True:
+        try:
+            age = time.time() - dt.datetime.fromisoformat(HEARTBEAT.read_text().strip()).timestamp()
+        except (OSError, ValueError):
+            age = 0
+        if age > 15 * 60 and not down:
+            down = True
+            notify(prof, "failed", f"Binod's watcher hasn't ticked for {int(age // 60)} min",
+                   lines=["It may be stuck on a long call or have crashed. On the laptop: `tmux attach -t binod`, "
+                          "or restart with `tmux kill-session -t =binod; binod/bin/binod-up`."])
+        elif age < 5 * 60 and down:
+            down = False
+            notify(prof, "ok", "Binod's watcher is ticking again")
+        time.sleep(120)
+
+
 class Adopted:
     """A worker still running from before a watcher restart (workers outlive the watcher)."""
     def __init__(self, pid: int):
@@ -1591,7 +1743,7 @@ def watch() -> None:
     for n in sorted(pending & set(prof.get("logins") or {})):
         start_login(con, prof, n)
     notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
-    next_gl = next_scan = next_auth = next_login = next_obs = 0.0
+    next_gl = next_scan = next_auth = next_login = next_obs = next_health = 0.0
     while True:
         cfg = load_config()
         t = time.time()
@@ -1608,6 +1760,9 @@ def watch() -> None:
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
                 next_scan = t + gap * 60
             due_reminders(con, prof)
+            if t >= next_health:
+                expire_stale(con); health_alerts(con, prof); daily_summary(con, prof, cfg)
+                next_health = time.time() + 300
             if t >= next_login:
                 login_watch(con, prof, cfg); next_login = t + 30 * 60
             login_tick(con, prof)
@@ -1643,6 +1798,10 @@ def main() -> None:
         scan(con, prof, cfg)
     elif c == "status":
         print(json.dumps(status_snapshot(con, cfg), indent=2))
+    elif c == "watchdog":
+        watchdog()
+    elif c == "summary":
+        daily_summary(con, prof, cfg, force=True)
     elif c == "run":
         wf, target = a.args[0], a.args[1]
         print(enqueue(con, prof, cfg, wf, target, source="cli", payload={"text": a.text}, force=True))

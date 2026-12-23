@@ -174,6 +174,7 @@ def ship(state: Path, db: Path | None = None, env_file: Path = ENV_FILE) -> dict
     except (OSError, ValueError):
         offs = {}
     sent = {}
+    ok_all = True
     for rel, stream in FILES.items():
         p = state / rel
         if not p.exists():
@@ -192,6 +193,7 @@ def ship(state: Path, db: Path | None = None, env_file: Path = ENV_FILE) -> dict
         rows = [r for r in (_parse(stream, ln) for ln in data[:end].decode("utf-8", "replace").splitlines()) if r]
         ok = all(_post(c, stream, rows[i:i + CHUNK]) for i in range(0, len(rows), CHUNK)) if rows else True
         if not ok:
+            ok_all = False
             break  # OpenObserve is down; try again next tick
         offs[rel] = off + end + 1
         sent[stream] = len(rows)
@@ -210,7 +212,16 @@ def ship(state: Path, db: Path | None = None, env_file: Path = ENV_FILE) -> dict
     tmp = offp.with_suffix(".tmp")
     tmp.write_text(json.dumps(offs))
     tmp.replace(offp)
+    if ok_all:
+        (state / "obs-last-ok").write_text(str(int(dt.datetime.now().timestamp())))
     return sent
+
+
+def last_ok(state: Path) -> float | None:
+    try:
+        return float((state / "obs-last-ok").read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def backfill_jobs(state: Path, db: Path) -> int:

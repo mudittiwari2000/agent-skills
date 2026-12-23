@@ -12,7 +12,7 @@ sys.path.insert(0, str(HERE.parent))
 import obs  # noqa: E402
 
 TEMPLATE = json.loads((HERE / "claude-code.dashboard.json").read_text())["tabs"][0]["panels"][0]
-FINAL = "status IN ('done','blocked','failed','awaiting_approval','rejected','notified')"
+FINAL = "status IN ('done','blocked','failed','awaiting_approval','rejected','notified','expired')"
 JOBS = f"\"binod_events\" WHERE kind IN ('job_finished','job_backfill') AND {FINAL}"
 WORKER = "\"claude_code\" WHERE binod_job IS NOT NULL AND binod_job <> '0'"
 
