@@ -10,13 +10,22 @@ set -uo pipefail
 HERE="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$HOME/.config/binod/env" ] && . "$HOME/.config/binod/env"
 STATE="${BINOD_STATE:-$HOME/.local/state/binod}"; mkdir -p "$STATE/logs"
-if [ "${1:-}" = "--stop" ]; then tmux kill-session -t binod 2>/dev/null && echo stopped; exit 0; fi
-if tmux has-session -t binod 2>/dev/null; then
+if [ "${1:-}" = "--stop" ]; then tmux kill-session -t =binod 2>/dev/null && echo stopped; exit 0; fi
+if tmux has-session -t =binod 2>/dev/null; then
   echo "binod already running (tmux attach -t binod)"
 else
   tmux new-session -d -s binod -n watch \
     "while true; do python3 '$HERE/binod.py' watch 2>>'$STATE/logs/watch.err'; echo \"\$(date -Is) watcher exited; restarting in 30s\" >>'$STATE/logs/watch.err'; sleep 30; done"
   echo "binod started (tmux attach -t binod)"
+fi
+# Optional local OpenObserve (logs, metrics, dashboards) in its own tmux session "binod-obs".
+# Started only when its binary and config exist; see README "Observability".
+O2_BIN="${BINOD_O2_BIN:-$HOME/.local/opt/openobserve/openobserve}"
+O2_ENV="${BINOD_O2_ENV:-$HOME/.config/binod/openobserve.env}"
+if [ -x "$O2_BIN" ] && [ -f "$O2_ENV" ] && ! tmux has-session -t =binod-obs 2>/dev/null; then
+  tmux new-session -d -s binod-obs -n o2 \
+    "set -a; . '$O2_ENV'; set +a; while true; do '$O2_BIN' >>'$STATE/logs/openobserve.log' 2>&1; echo \"\$(date -Is) openobserve exited; restarting in 30s\" >>'$STATE/logs/openobserve.log'; sleep 30; done"
+  echo "openobserve started (http://127.0.0.1:5080)"
 fi
 [ "${1:-}" = "--hold" ] && exec sleep infinity
 exit 0

@@ -52,6 +52,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import failures as fl  # noqa: E402
 import usage as us  # noqa: E402
+import obs  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -64,6 +65,7 @@ RUNTIME_KEYS = ("paused", "mode")
 DB_PATH = STATE / "binod.db"
 LOGS = STATE / "logs"
 HEARTBEAT = STATE / "heartbeat"
+obs.init(STATE)
 
 TERMINAL = {"done", "failed", "blocked", "rejected", "skipped", "shadow", "notified"}
 ACTIVE = {"queued", "running", "sleeping", "awaiting_approval"}
@@ -238,7 +240,7 @@ def flush_notify_backlog(prof) -> None:
 
 def log(msg: str) -> None:
     LOGS.mkdir(parents=True, exist_ok=True)
-    line = f"{iso()} {msg}"
+    line = f"{iso()} {obs.redact(msg)}"
     with open(LOGS / "binod.log", "a") as f:
         f.write(line + "\n")
     if sys.stderr.isatty():
@@ -328,6 +330,7 @@ def enqueue(con, prof, cfg, workflow, target, key=None, source="gitlab", payload
     con.commit()
     jid = cur.lastrowid
     log(f"job {jid} {workflow} {target} -> {status}")
+    obs.emit("job_queued", job=jid, workflow=workflow, target=target, source=source, status=status)
     if status in ("shadow", "notified"):
         verb = "would run" if status == "shadow" else "needs you"
         txt = (payload or {}).get("text", "")
@@ -907,6 +910,7 @@ ALLOWLIST_RE = re.compile(r"\b(allow[\s-]?list|white[\s-]?list|deny[\s-]?list|bl
 def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> None:
     text = (text or "").strip()
     m = DESK_RE.match(text)
+    obs.emit("desk_command", verb=(m.group(1).lower() if m else "free_text"), source=source)
     verb, rest = (m.group(1).lower(), m.group(2).strip()) if m else ("", text)
     verb = "ship" if verb.startswith("ship") else verb
     num = re.match(r"#?(\d+)\b", rest)
@@ -1127,7 +1131,7 @@ def run_claude(prompt, *, model, schema, allowed=None, permission_mode="bypassPe
         cmd += ["--session-id", session_id]
     if system:
         cmd += ["--append-system-prompt", system]
-    env = {**os.environ, **profile_env(prof), **(job_env or {})}
+    env = {**os.environ, **profile_env(prof), **obs.otel_env(0, log_name.split("-")[0]), **(job_env or {})}
     logf = LOGS / f"{log_name}.json"
     try:
         r = subprocess.run(cmd, cwd=os.path.expanduser(prof.get("work_dir", "~")), env=env, capture_output=True,
@@ -1184,6 +1188,7 @@ def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     cmd += ["--resume", resume] if resume else ["--session-id", sid, "--name", f"Binod #{j['id']} · {j['workflow']} · {short(j['target'])}"]
     env = {**os.environ, **profile_env(prof), "BINOD_JOB": str(j["id"]), "BINOD_WORKFLOW": j["workflow"],
            "BINOD_ALLOW": j["allow"] or "",
+           **obs.otel_env(j["id"], j["workflow"]),
            "BINOD_PLAY_JOBS": ",".join(str(x) for x in json.loads(j["payload"] or "{}").get("play_jobs") or []),
            "BINOD_SEND_ALLOW": ",".join([c["id"] for c in cfg.get("binod_send", []) if c.get("id")]
                                         + (json.loads(j["payload"] or "{}").get("send_grant") or [])),
@@ -1271,6 +1276,8 @@ def dispatch(con, prof, cfg) -> None:
         if j["workflow"] in VERSION_BUMPERS:
             bump_busy.add(project_of(j["target"]))
         log(f"job {j['id']} started pid {proc.pid}")
+        obs.emit("job_started", job=j["id"], workflow=j["workflow"], target=j["target"], source=j["source"],
+                 attempt=j["attempts"] + 1, resumed=bool(j["prompt"]))
 
 
 def finish(con, prof, jid, logf: Path) -> None:
@@ -1377,6 +1384,13 @@ def finish(con, prof, jid, logf: Path) -> None:
     con.execute(f"UPDATE jobs SET {sets} WHERE id=?", (*upd.values(), jid))
     con.commit()
     log(f"job {jid} -> {upd['status']} (${cost:.2f})")
+    try:
+        jr = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+        obs.emit(**obs.job_fields(jr, kind="job_finished", verdict=status, for_owner=bool((v.get("for_owner") or "").strip()),
+                                  failure_category=card.get("category") if isinstance(card, dict) else None,
+                                  run_turns=data.get("num_turns")))
+    except Exception as e:  # noqa: BLE001
+        log(f"obs emit failed for job {jid}: {e!r}")
 
 
 # ───────────────────────── logins ─────────────────────────
@@ -1438,7 +1452,7 @@ def login_tick(con, prof) -> None:
             resume_after_login(con, prof, name)
         else:
             log(f"login {name} failed: {out[-300:]!r}")
-            notify(prof, "failed", f"The {name} login didn't finish", lines=[out.strip()[-300:], f"Say `login {name}` to retry."])
+            notify(prof, "failed", f"The {name} login didn't finish", lines=[obs.redact(out.strip()[-300:]), f"Say `login {name}` to retry."])
 
 
 def login_watch(con, prof, cfg) -> None:
@@ -1577,7 +1591,7 @@ def watch() -> None:
     for n in sorted(pending & set(prof.get("logins") or {})):
         start_login(con, prof, n)
     notify(prof, "ok", "Binod watcher started", lines=[f"mode: {load_config().get('mode')}"])
-    next_gl = next_scan = next_auth = next_login = 0.0
+    next_gl = next_scan = next_auth = next_login = next_obs = 0.0
     while True:
         cfg = load_config()
         t = time.time()
@@ -1588,7 +1602,9 @@ def watch() -> None:
             if t >= next_gl and not cfg.get("paused"):
                 gitlab_tick(con, prof, cfg); next_gl = t + cfg.get("gitlab_interval_min", 3) * 60
             if t >= next_scan:
+                t0 = time.time()
                 scan(con, prof, cfg)
+                obs.emit("scan", duration_s=round(time.time() - t0, 1), work_hours=in_work_hours(cfg))
                 gap = cfg.get("scan_interval_min", 5) if in_work_hours(cfg) else cfg.get("scan_interval_off_hours_min", 30)
                 next_scan = t + gap * 60
             due_reminders(con, prof)
@@ -1597,6 +1613,12 @@ def watch() -> None:
             login_tick(con, prof)
             flush_notify_backlog(prof)
             dispatch(con, prof, load_config())
+            if t >= next_obs:
+                snap = us.current(STATE) or {}
+                obs.emit("usage", status=snap.get("status"), overage=snap.get("overage"),
+                         **{f"util_{k}": w.get("util") for k, w in (snap.get("windows") or {}).items()},
+                         gate=meta_get(con, "usage_state", "ok"), running=len(RUNNING))
+                obs.ship(STATE, DB_PATH); next_obs = time.time() + 60
         except Exception as e:  # noqa: BLE001
             log(f"loop error: {e!r} {getattr(e, 'filename', '') or ''}")
             notify_once(con, prof, f"loop-{type(e).__name__}", "failed", f"Watcher error: {e!r}"[:280])

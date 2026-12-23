@@ -3,7 +3,7 @@ import json, pathlib, sys, tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import binod as b
 
-tmp = pathlib.Path(tempfile.mkdtemp()); b.STATE = tmp
+tmp = pathlib.Path(tempfile.mkdtemp()); b.STATE = tmp; b.LOGS = tmp / "logs"
 posted = []
 b._post = lambda cmd, url: posted.append(cmd) or True
 b.subprocess.run = (lambda real: (lambda c, **k: real(["echo", "https://hooks.example/x"], **k)))(b.subprocess.run)
