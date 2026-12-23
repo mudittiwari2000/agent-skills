@@ -107,6 +107,18 @@ def dashboard():
     a(panel(16, "table", "Watcher errors and warnings",
             "SELECT at, msg FROM \"binod_log\" WHERE msg LIKE '%error%' OR msg LIKE '%failed%' OR msg LIKE '%timeout%' OR msg LIKE '%refused%' ORDER BY _timestamp DESC LIMIT 50",
             "binod_log", w=20, h=10, xpos=28, ypos=51))
+    # Row 0 (top): the bug backlog
+    for q in P:
+        q["layout"]["y"] += 10
+    COLS = ("CONCAT('B', CAST(id AS VARCHAR)) AS issue, last_value(status ORDER BY _timestamp) AS status, kind, workflow, "
+            "MAX(count) AS times, MAX(regressions) AS regressions, MAX(last_seen) AS last_seen, title, "
+            "last_value(root_cause ORDER BY _timestamp) AS root_cause FROM \"binod_issues\" GROUP BY id, kind, workflow, title ")
+    a(panel(17, "table", "Open Binod issues", "SELECT " + COLS +
+            "HAVING last_value(status ORDER BY _timestamp) IN ('open','proposed') ORDER BY regressions DESC, times DESC LIMIT 100",
+            "binod_issues", w=28, h=10, xpos=0, ypos=0,
+            desc="Binod's own bug backlog (issues.py): filed automatically from failures, guard refusals, watcher errors and missed scans; worked on by the daily binod-improve run. `bugs` in the desk lists them."))
+    a(panel(18, "table", "All Binod issues", "SELECT " + COLS + "ORDER BY times DESC LIMIT 200",
+            "binod_issues", w=20, h=10, xpos=28, ypos=0))
     d = copy.deepcopy(json.loads((HERE / "claude-code.dashboard.json").read_text()))
     d.update(dashboardId="binod_overview", title="Binod overview",
              description="Agent Binod: jobs, outcomes, failure cards, guard refusals, plan use and worker activity. Built by binod/dashboards/build.py.")

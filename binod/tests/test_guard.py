@@ -43,6 +43,8 @@ cases=[
  ("review thread: no disclosure", run("mcp__claude_ai_Slack__slack_send_message",{"channel_id":"D0AUTHOR1","thread_ts":"111.222","message":"re-reviewed"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"DENY"),
  ("review thread: reaction on request", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"D0AUTHOR1","message_ts":"111.222","emoji":"robot_face"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"allow"),
  ("review thread: reaction elsewhere", run("mcp__claude_ai_Slack__slack_add_reaction",{"channel_id":"D0AUTHOR1","message_ts":"5.5","emoji":"robot_face"},"slack_send",wf="mr-review",rthread="D0AUTHOR1:111.222"),"DENY"),
+ ("resolve loop with a variable id", run("Bash",{"command":"for d in aa bb; do glab api -X PUT \"projects/$P/merge_requests/1/discussions/$d?resolved=true\" | jq -c .id; done"},"gitlab_write"),"allow"),
+ ("variable id with a body still needs the line", run("Bash",{"command":"glab api -X PUT \"projects/1/merge_requests/1/discussions/$d?resolved=true\" -f body=hi"},"gitlab_write"),"DENY"),
  ("glab note disclosure", run("Bash",{"command":"glab api -X POST projects/1/merge_requests/2/notes -f body='🤖 Agent Binod line\nhi'"},"gitlab_write"),"allow"),
  ("review script w/o perm", run("Bash",{"command":"python3 x/gitlab_review.py post --mr-url u --report r --head-sha s"}),"DENY"),
  ("review script w/ perm", run("Bash",{"command":"python3 x/gitlab_review.py inline --mr-url u --comments c --head-sha s"},"gitlab_write"),"allow"),

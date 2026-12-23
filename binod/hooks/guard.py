@@ -182,7 +182,7 @@ def check_glab_write(c):
     if not glab_write:
         return
     need("gitlab_write", "A GitLab write")
-    resolve_only = (re.search(r"(-X|--method)\s*['\"]?PUT", c, re.I) and re.search(r"discussions/[0-9a-f]+(\?resolved=(true|false))?\b", c)
+    resolve_only = (re.search(r"(-X|--method)\s*['\"]?PUT", c, re.I) and re.search(r"discussions/(?:[0-9a-f]+|\$\{?\w+\}?)(\?resolved=(true|false))?(?![\w/])", c)
                     and re.search(r"resolved=(true|false)", c) and not re.search(r"\bbody\b|--input|=@", c))
     if resolve_only:
         return  # resolving or reopening a thread posts no text, so no disclosure is needed

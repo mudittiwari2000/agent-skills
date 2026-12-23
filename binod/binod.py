@@ -54,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import failures as fl  # noqa: E402
 import usage as us  # noqa: E402
 import obs  # noqa: E402
+import issues as iss  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -134,6 +135,7 @@ def db() -> sqlite3.Connection:
         """
     )
     fl.init(con)
+    iss.init(con)
     return con
 
 
@@ -619,7 +621,7 @@ def scan(con, prof, cfg) -> bool:
     oldest = f"{last - 90:.6f}"  # overlap; dedup by channel:ts
     scan_n = (meta_get(con, "scan_count") or 0) + 1
     tmpl = (HERE / "prompts/scan.md").read_text()
-    prompt = tmpl.format(
+    prompt = fill(tmpl,
         owner_id=prof["slack_user_id"], desk_id=prof["slack_desk_channel_id"],
         oldest=oldest, oldest_date=dt.datetime.fromtimestamp(last - 90).strftime("%Y-%m-%d"),
         # Slack's after:DATE leaves out DATE itself, so search from the day before; ts > oldest narrows it.
@@ -928,7 +930,7 @@ def handle_item(con, prof, cfg, it: dict) -> None:
         enqueue(con, prof, cfg, "slack-ask", target, source=kind, payload=payload)
 
 
-DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|why|activity|logs|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
+DESK_RE = re.compile(r"^\s*(approve|go|play|send|reject|no|run|pause|resume|status|mode|login|why|activity|logs|bugs?|fixed|wontfix|ship(?:[\s-]?it)?|review|cancel|canvas)(?![\w-])\s*(.*)$", re.I | re.S)
 JIRA_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
 
 
@@ -992,6 +994,17 @@ def handle_command(con, prof, cfg, text: str, payload: dict, source: str) -> Non
         set_cfg(prof, mode=rest); notify(prof, "ok", f"Mode: {rest}")
     elif verb == "canvas" and rest == "reset":
         meta_set(con, "canvas_sync_hold", None); notify(prof, "ok", "Canvas hold cleared: the canvas wins from the next scan.")
+    elif verb == "bugs" or (verb == "bug" and not rest.strip()):
+        rows = iss.open_issues(con, 15)
+        notify(prof, "ok", f"Binod issues: {len(rows)} open or proposed", lines=[iss.line(r) for r in rows] or ["none"])
+    elif verb == "bug":
+        iid = iss.file(con, "manual", rest.strip()[:200], key=rest.strip(), evidence=rest.strip())
+        notify(prof, "ok", f"Filed B{iid}; the daily improvement run will look at it")
+    elif verb in ("fixed", "wontfix") and re.match(r"[Bb]?\d+", rest):
+        m2 = re.match(r"[Bb]?(\d+)\s*(.*)", rest)
+        ok = iss.set_status(con, int(m2.group(1)), verb, fixed_in=m2.group(2) or None, notes=m2.group(2) or None)
+        con.commit()
+        notify(prof, "ok" if ok else "blocked", f"B{m2.group(1)} {'marked ' + verb if ok else 'not found'}")
     elif verb in ("activity", "logs"):
         n = int(rest) if rest.strip().isdigit() else 15
         try:
@@ -1116,6 +1129,12 @@ WORKER_SCHEMA = {
         "summary": {"type": "string", "description": "<=5 short bullets, Slack mrkdwn"},
         "recheck_in_s": {"type": ["integer", "null"]},
         "approval_ask": {"type": ["string", "null"], "description": "exactly what will happen on approval"},
+        "issue_updates": {"type": "array", "description": "binod-improve only: what you found per Binod issue",
+                          "items": {"type": "object", "required": ["id", "status"], "properties": {
+                              "id": {"type": "string"}, "status": {"enum": ["open", "proposed", "wontfix"]},
+                              "root_cause": {"type": "string"}, "proposed_fix": {"type": "string"},
+                              "proposal": {"type": "string", "description": "path of the proposal .md (with its .patch beside it)"},
+                              "notes": {"type": "string"}}}},
         "for_owner": {"type": ["string", "null"], "description": "with done: one line on what the owner must do or should know "
                       "(a draft to send, a tag to create, an MR to approve, something posted or pushed for them). "
                       "null when nothing happened that needs them; the job then stays out of the agent desk."},
@@ -1136,13 +1155,26 @@ WORKER_SCHEMA = {
 }
 
 
+class _Keep(dict):
+    def __missing__(self, k):
+        log(f"prompt placeholder {{{k}}} has no value (prompt newer than the running code?)")
+        return "{" + k + "}"
+
+
+def fill(tmpl: str, **kw) -> str:
+    """str.format that leaves unknown {placeholders} as they are. Prompt files are read on every use
+    but the code only at start, so a prompt edited with a new placeholder used to crash the watcher
+    loop until a restart (KeyError 'search_after' on 22 Dec, 'jira_account_id' on 23 Dec 2026)."""
+    return tmpl.format_map(_Keep(kw))
+
+
 def build_prompt(cfg, j) -> str:
     wf = cfg["workflows"][j["workflow"]]
     p = json.loads(j["payload"] or "{}")
     tmpl = load_profile().get("workflow_prompts", {}).get(j["workflow"]) or wf["prompt"]
     thread = p.get("permalink") or (f"Slack channel {p['channel_id']}, thread ts {p.get('thread_ts') or p.get('ts')}"
                                     if p.get("channel_id") and p.get("ts") else "")
-    return tmpl.format(target=j["target"], text=p.get("text", ""), permalink=thread,
+    return fill(tmpl, target=j["target"], text=p.get("text", ""), permalink=thread,
                                from_name=p.get("from_name", ""), channel_id=p.get("channel_id", ""),
                                ts=p.get("ts", ""), thread_ts=p.get("thread_ts") or p.get("ts", ""),
                                review_channels=", ".join(f"{c.get('name', '')} ({c['id']})" for c in cfg.get("watch_channels", [])
@@ -1203,7 +1235,7 @@ def profile_env(prof) -> dict:
 def worker_cmd(prof, cfg, j) -> tuple[list[str], dict, str]:
     """Build the argv for a worker (run non-blocking with Popen)."""
     wf = cfg["workflows"][j["workflow"]]
-    system = (HERE / "prompts/worker.md").read_text().format(
+    system = fill((HERE / "prompts/worker.md").read_text(),
         job_id=j["id"], workflow=j["workflow"], allow=j["allow"] or "(read-only: no external writes)",
         approve_allow=",".join(sorted(set(wf.get("allow", [])) | set(wf.get("approve_allow", [])))) or "(none)",
         owner=prof.get("owner_name", "the user"), reaction=prof.get("reaction") or "robot_face")
@@ -1374,6 +1406,9 @@ def finish(con, prof, jid, logf: Path) -> None:
             p["allowlist_pending"] = changes
             con.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(p), jid))
             j = con.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
+    applied = apply_issue_updates(con, j, v)
+    if applied:
+        log(f"job {jid} issue updates: {', '.join(applied)}")
     if status == "done" and j["workflow"] in QUIET_DONE:
         con.execute("UPDATE jobs SET status='done', finished=?, summary=?, cost_usd=? WHERE id=?",
                     (iso(), v.get("summary", ""), cost, jid))
@@ -1674,6 +1709,11 @@ def daily_summary(con, prof, cfg, force=False) -> bool:
     if exp:
         lines.append("*Expired unanswered:* " + ", ".join(f"#{e['id']} {e['workflow']}" for e in exp)
                      + " (say `run N` to redo one)")
+    new_iss = con.execute("SELECT COUNT(*) FROM issues WHERE first_seen >= ?", (since,)).fetchone()[0]
+    top = iss.open_issues(con, 3)
+    n_open = con.execute("SELECT COUNT(*) FROM issues WHERE status IN ('open','proposed')").fetchone()[0]
+    if n_open:
+        lines.append(f"*Binod issues:* {n_open} open ({new_iss} new). Top: " + "; ".join(iss.line(r) for r in top) + " · `bugs` lists them")
     snap = us.current(STATE) or {}
     w = snap.get("windows") or {}
     if w:
@@ -1684,6 +1724,42 @@ def daily_summary(con, prof, cfg, force=False) -> bool:
     meta_set(con, "summary_since", iso())
     meta_set(con, "expired_pending", [])
     return True
+
+
+def maybe_improve(con, prof, cfg) -> None:
+    """Once a day, after work hours, queue the binod-improve job when there are open issues."""
+    wf = cfg["workflows"].get("binod-improve")
+    if not wf or not wf.get("enabled", True) or cfg.get("paused"):
+        return
+    tz = ZoneInfo(cfg.get("work_hours", {}).get("tz", "UTC"))
+    t = dt.datetime.now(tz)
+    if t.strftime("%H:%M") < wf.get("run_after", cfg.get("work_hours", {}).get("end", "21:00")):
+        return
+    day = t.date().isoformat()
+    if meta_get(con, "improve_day") == day:
+        return
+    n = con.execute("SELECT COUNT(*) FROM issues WHERE status='open'").fetchone()[0]
+    meta_set(con, "improve_day", day)
+    if n:
+        enqueue(con, prof, cfg, "binod-improve", f"issues:{day}", source="binod", payload={"open": n}, force=True)
+
+
+def apply_issue_updates(con, j, v) -> list:
+    """The binod-improve worker can't write Binod's database; it returns issue_updates and the watcher applies them."""
+    done = []
+    if j["workflow"] != "binod-improve":
+        return done
+    for u in v.get("issue_updates") or []:
+        try:
+            iid = int(str(u.get("id")).lstrip("Bb"))
+        except (TypeError, ValueError):
+            continue
+        st = u.get("status") if u.get("status") in ("open", "proposed", "wontfix") else "open"
+        if iss.set_status(con, iid, st, root_cause=u.get("root_cause"), proposed_fix=u.get("proposed_fix"),
+                          proposal=u.get("proposal"), notes=u.get("notes")):
+            done.append(f"B{iid} {st}")
+    con.commit()
+    return done
 
 
 def watchdog() -> None:
@@ -1776,7 +1852,8 @@ def watch() -> None:
                 next_scan = t + (gap * 60 if ok is not False else 60)
             due_reminders(con, prof)
             if t >= next_health:
-                expire_stale(con); health_alerts(con, prof); daily_summary(con, prof, cfg)
+                iss.collect(con, STATE); expire_stale(con); health_alerts(con, prof); daily_summary(con, prof, cfg)
+                maybe_improve(con, prof, cfg)
                 next_health = time.time() + 300
             if t >= next_login:
                 login_watch(con, prof, cfg); next_login = t + 30 * 60
@@ -1815,6 +1892,18 @@ def main() -> None:
         print(json.dumps(status_snapshot(con, cfg), indent=2))
     elif c == "watchdog":
         watchdog()
+    elif c == "issues":
+        if not os.environ.get("BINOD_JOB"):
+            iss.collect(con, STATE)  # jobs only read; the watcher collects
+        rows = con.execute("SELECT * FROM issues ORDER BY status, regressions DESC, count DESC").fetchall() if "all" in a.args \
+            else iss.open_issues(con, 200)
+        for r in rows:
+            print(iss.line(r))
+    elif c == "issue":
+        # binod.py issue <fixed|wontfix|open|proposed> <id> [commit or note]
+        st, iid = a.args[0], int(a.args[1].lstrip("Bb"))
+        extra = " ".join(a.args[2:]) or None
+        print(iss.set_status(con, iid, st, fixed_in=extra if st == "fixed" else None, notes=extra)); con.commit()
     elif c == "summary":
         daily_summary(con, prof, cfg, force=True)
     elif c == "run":

@@ -199,14 +199,26 @@ def ship(state: Path, db: Path | None = None, env_file: Path = ENV_FILE) -> dict
         sent[stream] = len(rows)
     if db and db.exists():
         try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-            con.row_factory = sqlite3.Row
+            con2 = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            con2.row_factory = sqlite3.Row
             last = offs.get("failures_id", 0)
-            rows = [_stamp(dict(r)) for r in con.execute("SELECT * FROM failures WHERE id > ? ORDER BY id LIMIT 500", (last,))]
-            con.close()
+            rows = [_stamp(dict(r)) for r in con2.execute("SELECT * FROM failures WHERE id > ? ORDER BY id LIMIT 500", (last,))]
             if rows and _post(c, "binod_failures", rows):
                 offs["failures_id"] = rows[-1]["id"]
                 sent["binod_failures"] = len(rows)
+            # issue backlog: send a row whenever an issue is new or its count/status changed
+            seen_iss = offs.get("issues", {})
+            try:
+                cur = [dict(r) for r in con2.execute("SELECT * FROM issues")]
+            except sqlite3.Error:
+                cur = []
+            changed = [r for r in cur if seen_iss.get(str(r["id"])) != f"{r['count']}:{r['status']}"]
+            if changed and _post(c, "binod_issues", [{**r, "at": r["last_seen"], "_timestamp": int(dt.datetime.now().timestamp() * 1e6)} for r in changed]):
+                for r in changed:
+                    seen_iss[str(r["id"])] = f"{r['count']}:{r['status']}"
+                offs["issues"] = seen_iss
+                sent["binod_issues"] = len(changed)
+            con2.close()
         except sqlite3.Error:
             pass
     tmp = offp.with_suffix(".tmp")
